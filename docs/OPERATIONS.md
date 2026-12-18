@@ -60,7 +60,8 @@ enabled. Reads and UDP remain outside that boundary. The writable roots
 must not include harness state and control files. `sandbox = "none"` explicitly
 runs trusted commands with your OS privileges. Commands have bounded output
 and time limits. The harness cleans up its owned process group during normal
-cancellation. A crash or forcible kill can leave processes alive.
+cancellation. A crash or forcible kill can leave processes alive. See the
+[platform matrix and installed checks](COMMAND_ISOLATION.md).
 
 ### Verify Rust compiler locations
 
@@ -462,3 +463,19 @@ historical metadata, never proof of a live prompt or permission.
 A watcher disconnect does not end or approve anything. Only the existing
 owning terminal/editor or configured approver can answer; these flags and
 cursors cannot send a decision or mutate the run.
+
+### Stop an interactive turn
+
+In `soulsteads-harness chat`, type `/stop` and press Enter to cancel the active
+turn or manual compaction. This returns to the chat instead of exiting. At a
+tool approval question, `/stop` cancels the turn without granting approval.
+At an idle prompt it reports that there is no active turn. It is a local
+command: the text is not sent to the model or saved as a user message.
+
+While work is active, chat keeps up to eight follow-up lines in order. If you
+type more, it warns you and ignores the extra lines rather than blocking
+`/stop`. Resubmit any ignored lines when the chat is ready.
+
+Cancellation does not undo completed effects. An interrupted tool may still
+have an unknown result; inspect it before acknowledging or retrying it.
+ACP clients can continue to use the existing `session/cancel` notification.
