@@ -1915,6 +1915,9 @@ fn exact_oauth_tool(listed: Vec<rmcp::model::Tool>, tool_name: &str) -> Option<r
     Some(tool)
 }
 
+#[cfg(test)]
+mod operator_probe_tests;
+
 pub(crate) async fn probe_operator_read_only<F, Fut>(
     client: reqwest::Client,
     url: &str,
@@ -1962,11 +1965,11 @@ where
         if !accepted_versions().contains(&info.protocol_version) {
             return Err(());
         }
-        exact_oauth_tool(
-            list_all(peer, &Limits::default()).await.map_err(|_| ())?,
-            tool_name,
-        )
-        .ok_or(())?;
+        let limits = Limits::default();
+        let listed = list_all(peer, &limits).await.map_err(|_| ())?;
+        // A bounded reader may return an over-cap prefix without the final page.
+        // Use the same catalog and schema admission as the normal OAuth session.
+        bounded_oauth_tool(listed, &limits, tool_name).ok_or(())?;
         attest().await.map_err(|_| ())?;
         let mut params = CallToolRequestParams::new(tool_name.to_owned());
         params.arguments = Some(serde_json::Map::new());
