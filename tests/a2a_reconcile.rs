@@ -347,6 +347,10 @@ struct GoalBoard {
     address: std::net::SocketAddr,
     done: Arc<std::sync::atomic::AtomicBool>,
     stale_approval: Arc<std::sync::atomic::AtomicBool>,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+    hold_read: Arc<std::sync::atomic::AtomicBool>,
+    read_entered: Arc<Notify>,
+    release_read: Arc<Notify>,
 }
 
 async fn goal_board() -> GoalBoard {
@@ -354,13 +358,30 @@ async fn goal_board() -> GoalBoard {
     let state = done.clone();
     let stale_approval = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stale = stale_approval.clone();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hold_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read_entered = Arc::new(Notify::new());
+    let release_read = Arc::new(Notify::new());
+    let (count, hold, entered, release) = (
+        reads.clone(),
+        hold_read.clone(),
+        read_entered.clone(),
+        release_read.clone(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = Router::new().route("/api/issues/DEMO-1", axum::routing::get(move |headers: HeaderMap| {
         let state = state.clone();
         let stale = stale.clone();
+        let (count, hold, entered, release) =
+            (count.clone(), hold.clone(), entered.clone(), release.clone());
         async move {
             assert_eq!(headers["authorization"], "Bearer wbv_reviewer_fixture");
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if hold.load(std::sync::atomic::Ordering::Relaxed) {
+                entered.notify_one();
+                release.notified().await;
+            }
             let (state, revision, reviewed_submission) =
                 if !state.load(std::sync::atomic::Ordering::Relaxed) {
                     ("in_review", 1, "evidence")
@@ -384,6 +405,10 @@ async fn goal_board() -> GoalBoard {
         address,
         done,
         stale_approval,
+        reads,
+        hold_read,
+        read_entered,
+        release_read,
     }
 }
 
@@ -531,6 +556,83 @@ async fn durable_goal_restart_repairs_receipt_and_only_workboard_can_complete() 
             .count(),
         1
     );
+    assert!(!journal.contains("Independent peer report."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_goal_killed_after_reviewer_observation_does_not_repeat_the_read() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer(false).await;
+    let board = goal_board().await;
+    let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+    let cfg = goal_config(dir.path(), &model, peer.address, &board);
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, followup)
+        .await
+        .unwrap()
+        .unwrap();
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    board.hold_read.store(true, Relaxed);
+    let mut resuming = goal_cli(dir.path(), &cfg)
+        .args([
+            "run",
+            "--session",
+            &session,
+            "Recover the recorded reviewer.",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(ACK_TIMEOUT, board.read_entered.notified())
+        .await
+        .expect("the board check only starts after the terminal reviewer result is recorded");
+    let journal = dir
+        .path()
+        .join(format!("home/agents/tester/sessions/{session}.jsonl"));
+    let prefix = std::fs::read_to_string(&journal).unwrap();
+    let count_kind = |text: &str, key: &str| {
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| row["kind"] == key)
+            .count()
+    };
+    assert_eq!(count_kind(&prefix, "goal_reviewer_observed"), 1);
+    assert!(!prefix.contains("Independent peer report."));
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    assert_eq!(board.reads.load(Relaxed), 1);
+    resuming.kill().await.unwrap();
+    resuming.wait().await.unwrap();
+    board.hold_read.store(false, Relaxed);
+    board.release_read.notify_one();
+
+    // A terminal peer result must not substitute for the current review. A
+    // stale submission is still unsafe after both process interruptions.
+    board.done.store(true, Relaxed);
+    board.stale_approval.store(true, Relaxed);
+    let (code, output) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+    assert_ne!(code, 0, "{output}");
+    assert!(output.contains("goal_evidence_unavailable"), "{output}");
+    assert_eq!(board.reads.load(Relaxed), 2);
+
+    board.stale_approval.store(false, Relaxed);
+    let (code, output) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("goal_verified"), "{output}");
+    assert_eq!(board.reads.load(Relaxed), 3);
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+
+    let journal = std::fs::read_to_string(journal).unwrap();
+    assert!(journal.starts_with(&prefix));
+    assert_eq!(count_kind(&journal, "goal_reviewer_observed"), 1);
+    assert_eq!(count_kind(&journal, "goal_reviewer_receipt"), 1);
+    assert_eq!(count_kind(&journal, "goal_reviewer_read_reserved"), 1);
     assert!(!journal.contains("Independent peer report."));
 }
 
