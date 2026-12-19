@@ -336,7 +336,7 @@ pub(super) fn read_context_binding(
     Ok(binding.map(str::to_owned))
 }
 
-pub(super) struct Reconciliation {
+pub(crate) struct Reconciliation {
     pub(crate) peer: String,
     pub(crate) run_id: String,
     pub(crate) task_id: String,
@@ -345,7 +345,7 @@ pub(super) struct Reconciliation {
     pub(crate) receipt_sha256: String,
 }
 
-pub(super) fn reconciliation(
+pub(crate) fn reconciliation(
     store: &SessionStore,
     session: &str,
     attempt: &str,
