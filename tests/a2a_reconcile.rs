@@ -17,6 +17,7 @@ use tokio::{
 
 const TOKEN: &str = "synthetic-recovery-key-local-only";
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const ACK_TEXT: &str = "Synthetic acknowledgement marker.";
 
 struct Peer {
     address: std::net::SocketAddr,
@@ -59,6 +60,10 @@ async fn peer(hold_ack: bool) -> Peer {
                     if hold_ack {
                         std::future::pending::<()>().await;
                     }
+                    task["status"]["message"] = json!({
+                        "messageId":"ack-message", "contextId":"stable-context",
+                        "taskId":"test-task", "role":"ROLE_AGENT", "parts":[{"text":ACK_TEXT}]
+                    });
                     json!({"task":task})
                 }
                 "GetTask" => {
@@ -210,6 +215,7 @@ async fn killed_after_ack_reconciles_same_task_once_and_never_sends_again() {
     let sent = receipt(dir.path(), &cfg, &session).await;
     let attempt = sent["attempt_id"].as_str().unwrap();
     assert_eq!(sent["task_id"], "test-task");
+    assert!(model.requests.lock().unwrap()[1].contains(ACK_TEXT));
     assert_reason(
         reconcile(dir.path(), &cfg, &session, attempt).await,
         "locked",
@@ -557,6 +563,26 @@ async fn durable_goal_restart_repairs_receipt_and_only_workboard_can_complete() 
         1
     );
     assert!(!journal.contains("Independent peer report."));
+    let requests = model.requests.lock().unwrap();
+    let in_journal = journal.contains(ACK_TEXT);
+    let in_model = requests.iter().any(|request| request.contains(ACK_TEXT));
+    assert!(
+        !in_journal && !in_model,
+        "reviewer acknowledgement leaked text: journal={in_journal}, model={in_model}"
+    );
+    let followup: Value = serde_json::from_str(&requests[1]).unwrap();
+    let tool_result = followup["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "send-review")
+        .expect("model receives the original send result");
+    let ack: Value = serde_json::from_str(tool_result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        ack,
+        json!({"task_id":"test-task", "state":"TASK_STATE_WORKING",
+            "peer_context_sha256":soulsteads_harness::instructions::sha256_hex(b"a2a-context:v1:stable-context")})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
