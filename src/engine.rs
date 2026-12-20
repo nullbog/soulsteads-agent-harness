@@ -189,6 +189,7 @@ struct RunInputs {
     deadline: Option<Instant>,
     /// Foreground follow-through may resume only this exact waiting goal.
     waiting_goal: Option<String>,
+    worker: Option<crate::goal_worker::Pin>,
     fresh_goal: Option<FreshGoalSession>,
     review: ReviewRun,
     recovery: Option<Arc<GoalRecovery>>,
@@ -1620,6 +1621,36 @@ impl Engine {
         ).await
     }
 
+    /// Resume one explicitly enrolled goal. The enrollment is rechecked with
+    /// the normal writer lock, before any repair and at the admission boundary.
+    pub async fn resume_enrolled_goal(
+        &self,
+        session: String,
+        worker: crate::goal_worker::Pin,
+        deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        engine.run_owned(
+            RunRequest {
+                task: "A fresh Workboard check has identified the next authorized step for the original goal. Use the verified scope above and preserve all existing approval and effect limits. Do not repeat completed writes.".into(),
+                session_id: Some(session),
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            cancel,
+            None,
+            RunInputs {
+                waiting_goal: Some(worker.goal_id.clone()),
+                worker: Some(worker),
+                deadline: Some(deadline.min(Instant::now() + Duration::from_secs(self.policy.limits.deadline_secs))),
+                ..RunInputs::default()
+            },
+        ).await
+    }
+
     /// Offline diagnostic of the same native retrieval tools. No repair,
     /// acknowledgement, approval override, provider or journal mutation.
     pub async fn inspect_evidence(
@@ -1749,6 +1780,7 @@ impl Engine {
             recovery,
             acp_cancellation,
             waiting_goal,
+            worker,
         }: RunInputs,
     ) -> Result<RunOutcome, HarnessError> {
         if self.mcp_expected && self.mcp.is_none() {
@@ -1782,6 +1814,22 @@ impl Engine {
             acquired = self.store.lock(&session_id)?;
             &acquired
         };
+        if let Some(worker) = &worker {
+            worker.gate.validate_scope(&self.store, &session_id)?;
+            let _control = worker.gate.require_armed(worker)?;
+            worker.verify_tool_workspace(&self.registry)?;
+            let goal = worker.gate.verify_journal()?;
+            if goal.binding.goal_id != worker.goal_id
+                || !matches!(
+                    goal.disposition,
+                    GoalDisposition::Waiting | GoalDisposition::Runnable
+                )
+            {
+                return Err(HarnessError::SessionInvalid(
+                    "enrolled goal identity or disposition changed; no turn admitted".into(),
+                ));
+            }
+        }
         let wait_for_review = review != ReviewRun::Ordinary;
         if review == ReviewRun::Retry {
             // Inspect under the same writer lock as admission and reject
@@ -1921,7 +1969,9 @@ impl Engine {
         let goal_progress = durable_goal::bind(self, &mut journal, &records, resume_goal)?;
         if let Some(expected) = waiting_goal.as_deref() {
             if !goal_progress.as_ref().is_some_and(|goal| {
-                goal.binding.goal_id == expected && goal.disposition == GoalDisposition::Waiting
+                goal.binding.goal_id == expected
+                    && (goal.disposition == GoalDisposition::Waiting
+                        || (worker.is_some() && goal.disposition == GoalDisposition::Runnable))
             }) {
                 return Err(HarnessError::SessionInvalid(
                     "foreground goal identity or waiting disposition changed; no turn admitted"
@@ -2186,6 +2236,7 @@ impl Engine {
             )?;
         }
 
+        let mut worker_dispatch = None;
         if resume_goal {
             if let (Some(verifier), Some(_)) = (
                 &self.goal,
@@ -2203,11 +2254,14 @@ impl Engine {
                 &records,
                 &mut goal_state,
                 &mut req.task,
-                &cancel,
-                deadline,
-                wait_for_review,
-                recovery.is_some(),
-                foreground_task_len.is_some(),
+                durable_goal::PreflightControl {
+                    cancel: &cancel,
+                    deadline,
+                    wait_for_review,
+                    supervised_recovery: recovery.is_some(),
+                    foreground_follow: foreground_task_len.is_some(),
+                    worker_dispatch: worker.as_ref().map(|_| &mut worker_dispatch),
+                },
             )
             .await?;
             let preflight = match (preflight, foreground_task_len) {
@@ -2242,6 +2296,20 @@ impl Engine {
                 return Ok(waiting);
             }
         }
+        // The control lock serializes pause/drain/cancel with the durable
+        // admission below. It is released before the admitted turn executes.
+        let worker_control = if let Some(worker) = &worker {
+            let gate = worker.gate.require_armed(worker)?;
+            worker.verify_tool_workspace(&self.registry)?;
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                return Err(HarnessError::SessionInvalid(
+                    "goal worker stopped before admission".into(),
+                ));
+            }
+            Some(gate)
+        } else {
+            None
+        };
         // ---- admit the run ----
         let run_id = uuid::Uuid::new_v4().to_string();
         ctx.run_id = Some(run_id.clone());
@@ -2254,6 +2322,14 @@ impl Engine {
         ctx.journal.append(&Record::RunAdmitted {
             run_id: run_id.clone(),
         })?;
+        if let Some(observation) = worker_dispatch {
+            // Only an armed, durably admitted worker owns this ready revision.
+            // A drain before RunAdmitted leaves it available to the next owner.
+            ctx.journal.append(&Record::GoalEvidence {
+                observation: observation.clone(),
+            })?;
+            goal_state = observation;
+        }
         if waiting_goal.is_some() {
             durable_goal::transition(&mut ctx, GoalDisposition::Runnable, None)?;
         }
@@ -2271,6 +2347,7 @@ impl Engine {
             run_id: run_id.clone(),
             system_sha256: system_sha.clone(),
         })?;
+        drop(worker_control);
         // Reopen only after the durable run start. Terminal settle fences this
         // same admission boundary before taking its final inbox snapshot.
         crate::followup::activate(&self.store, &session_id)?;

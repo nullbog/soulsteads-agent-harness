@@ -200,6 +200,17 @@ pub(super) fn resuming_has_unknown_effect(state: &SessionState) -> bool {
         || state.pending_check.is_some()
 }
 
+pub(super) struct PreflightControl<'a> {
+    pub cancel: &'a CancellationToken,
+    pub deadline: Instant,
+    pub wait_for_review: bool,
+    pub supervised_recovery: bool,
+    /// Before admission, a signal ends the foreground wait, not the goal.
+    pub foreground_follow: bool,
+    /// For a worker, hold the dispatch snapshot until its final arming check.
+    pub worker_dispatch: Option<&'a mut Option<GoalState>>,
+}
+
 pub(super) const ACP_DISCONNECTED: &str = "acp_transport_disconnected";
 pub(crate) const ACP_RETRY_REQUIRED: &str =
     "ACP connection ended during this Workboard goal. Inspect its journal and use /retry to recover an exact recorded submission.";
@@ -367,11 +378,14 @@ pub(super) async fn preflight(
     records: &[Record],
     verifier_state: &mut GoalState,
     task: &mut String,
-    cancel: &CancellationToken,
-    deadline: Instant,
-    wait_for_review: bool,
-    supervised_recovery: bool,
-    foreground_follow: bool,
+    PreflightControl {
+        cancel,
+        deadline,
+        wait_for_review,
+        supervised_recovery,
+        foreground_follow,
+        worker_dispatch,
+    }: PreflightControl<'_>,
 ) -> Result<Option<RunOutcome>, HarnessError> {
     let (Some(current), Some(verifier)) = (ctx.goal_progress.as_ref(), engine.goal.as_ref()) else {
         return Ok(None);
@@ -463,6 +477,7 @@ pub(super) async fn preflight(
     let unconfirmed_initial = !disposition.terminal() && initial_dispatch_unconfirmed(records);
     let reattach = wait_for_review && !disposition.terminal() && !unconfirmed_initial;
     let missing_receipt = reattach && !verifier_state.has_review_receipt();
+    let prior = worker_dispatch.as_ref().map(|_| verifier_state.clone());
     let mut waiting = false;
     let mut decision = loop {
         if let Some(stop) = reviewer_stop.or_else(|| pre_check(cancel, deadline)) {
@@ -532,6 +547,11 @@ pub(super) async fn preflight(
         && !missing_receipt
         && !(reconcile_initial && matches!(decision, Ok(GoalDecision::Continue { .. })))
     {
+        if matches!(&decision, Ok(GoalDecision::Continue { .. })) {
+            if let (Some(pending), Some(prior)) = (worker_dispatch, prior.as_ref()) {
+                *pending = Some(verifier_state.defer_dispatch(prior));
+            }
+        }
         ctx.journal.append(&Record::GoalEvidence {
             observation: verifier_state.clone(),
         })?;

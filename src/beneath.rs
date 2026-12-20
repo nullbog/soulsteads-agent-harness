@@ -113,6 +113,11 @@ fn mkdirat(dirfd: RawFd, name: &CStr, mode: u32) -> io::Result<()> {
 }
 
 impl Dir {
+    /// Metadata for this already-open directory, not a second path lookup.
+    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        File::from(self.fd.try_clone()?).metadata()
+    }
+
     /// Open the base directory. The base path is resolved normally (it is the
     /// operator-granted root, not model- or attacker-supplied input).
     pub fn open_base(path: &Path) -> io::Result<Dir> {
@@ -345,6 +350,19 @@ impl Dir {
             )
         };
         if r == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Atomically replace a directory entry without following either name.
+    pub(crate) fn rename_replace(&self, dir: &Path, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        let d = self.walk(dir, None)?;
+        let (from, to) = (cname(from)?, cname(to)?);
+        // SAFETY: live directory fd and two live NUL-terminated names.
+        if unsafe { libc::renameat(d.as_raw_fd(), from.as_ptr(), d.as_raw_fd(), to.as_ptr()) } == 0
+        {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
