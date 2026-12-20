@@ -126,7 +126,7 @@ enum Cmd {
         #[arg(long, requires = "session", conflicts_with_all = ["ack", "allow_instruction_change", "allow_grants_change", "approve_ask", "image"])]
         wait_for_review: bool,
         /// Linux only: recover one clean Workboard review wait if its owner crashes. Stop the supervisor with Ctrl-C or SIGTERM.
-        #[arg(long, conflicts_with_all = ["session", "wait_for_review", "ack", "allow_instruction_change", "allow_grants_change", "approve_ask", "ask_tty", "image"])]
+        #[arg(long, conflicts_with_all = ["session", "wait_for_review", "ack", "allow_instruction_change", "allow_grants_change", "approve_ask", "ask_tty", "image", "remote_skill_origin", "remote_skill_uri"])]
         recover_once: bool,
         /// Acknowledge an interrupted tool attempt by attempt id (see `show`);
         /// recorded as uncertain, never replayed.
@@ -154,6 +154,22 @@ enum Cmd {
         /// (nothing written, nothing sent) if unsupported; never dropped.
         #[arg(long = "image")]
         image: Vec<PathBuf>,
+        /// Configured MCP server label for the one remote SKILL.md entry point to
+        /// frame into this fresh run. Requires --remote-skill-uri.
+        #[arg(
+            long,
+            requires = "remote_skill_uri",
+            conflicts_with_all = ["session", "ack", "allow_instruction_change", "allow_grants_change", "image"]
+        )]
+        remote_skill_origin: Option<String>,
+        /// Exact SKILL.md URI served by --remote-skill-origin. Remote skill
+        /// content is framed only for this run and is not journaled or resumable.
+        #[arg(
+            long,
+            requires = "remote_skill_origin",
+            conflicts_with_all = ["session", "ack", "allow_instruction_change", "allow_grants_change", "image"]
+        )]
+        remote_skill_uri: Option<String>,
         #[command(flatten)]
         sel: Selection,
         #[arg(long, value_enum, default_value = "jsonl")]
@@ -799,7 +815,7 @@ async fn main() -> ExitCode {
             let result = match cmd {
                 McpSkillsCmd::List => Ok(json!({
                     "skills": host.remote_skills(),
-                    "model_exposure": "none: this read-only milestone does not activate or offer remote skills to model runs",
+                    "model_exposure": "none: this inspection command does not activate or offer remote skills to a model run",
                 })),
                 McpSkillsCmd::Inspect { origin, skill_uri } => host
                     .lookup_remote_skill(&origin, &skill_uri, &cancel)
@@ -846,6 +862,8 @@ async fn main() -> ExitCode {
             approve_ask,
             ask_tty,
             image,
+            remote_skill_origin,
+            remote_skill_uri,
             sel,
             format,
         } => {
@@ -955,19 +973,24 @@ async fn main() -> ExitCode {
                     .resume_goal_review(session.expect("clap requires --session"), cancel)
                     .await
             } else {
-                engine
-                    .run_with_images(
-                        RunRequest {
-                            task,
-                            session_id: session,
-                            ack_interrupted: ack,
-                            allow_instruction_change,
-                            allow_grants_change,
-                        },
-                        images,
-                        cancel,
-                    )
-                    .await
+                let request = RunRequest {
+                    task,
+                    session_id: session,
+                    ack_interrupted: ack,
+                    allow_instruction_change,
+                    allow_grants_change,
+                };
+                match (remote_skill_origin, remote_skill_uri) {
+                    (Some(origin), Some(uri)) => {
+                        // Clap rejects incompatible run modes. The engine verifies
+                        // fresh-session admission before journal or provider work.
+                        engine
+                            .run_with_remote_skill(request, &origin, &uri, cancel)
+                            .await
+                    }
+                    (None, None) => engine.run_with_images(request, images, cancel).await,
+                    _ => unreachable!("clap requires the remote skill selector pair"),
+                }
             };
             // Every exit path (completed, failed, cancelled, deadline, error)
             // closes MCP connections and kills their process groups.
@@ -975,7 +998,25 @@ async fn main() -> ExitCode {
                 h.shutdown().await;
             }
             match result {
-                Ok(o) => ExitCode::from(exit_code(o.status)),
+                Ok(o) => {
+                    if o.session_id.is_empty() && o.run_id.is_empty() {
+                        // A remote skill preflight can stop before admitting a
+                        // session. Report the outcome without inventing IDs.
+                        if jsonl {
+                            println!(
+                                "{}",
+                                json!({
+                                    "type": "run_preflight_stopped",
+                                    "status": o.status,
+                                    "reason": o.reason,
+                                })
+                            );
+                        } else if let Some(reason) = &o.reason {
+                            eprintln!("Run stopped before starting a session: {reason}");
+                        }
+                    }
+                    ExitCode::from(exit_code(o.status))
+                }
                 Err(e) => fail(&e, jsonl),
             }
         }
