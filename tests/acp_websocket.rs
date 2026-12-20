@@ -704,14 +704,15 @@ fn certificates(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        output.stdout
     };
+    // Match the repository's cross-platform MCP TLS fixture. This tests
+    // certificate validation without depending on EC output from the host CLI.
     openssl(&[
         "req",
         "-x509",
         "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:P-256",
+        "rsa:2048",
         "-keyout",
         "ca.key",
         "-out",
@@ -729,9 +730,7 @@ fn certificates(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     openssl(&[
         "req",
         "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:P-256",
+        "rsa:2048",
         "-keyout",
         "server.key",
         "-out",
@@ -761,8 +760,7 @@ fn certificates(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         "-extfile",
         "ext",
     ]);
-    // LibreSSL may emit an SEC1 key where OpenSSL emits PKCS#8. Use
-    // the same supported fixture encoding for both TLS implementations.
+    // Normalize the generated fixture key and confirm the pair before listen.
     openssl(&[
         "pkcs8",
         "-topk8",
@@ -772,6 +770,11 @@ fn certificates(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         "-out",
         "server.pk8.pem",
     ]);
+    assert_eq!(
+        openssl(&["x509", "-in", "server.pem", "-pubkey", "-noout"]),
+        openssl(&["pkey", "-in", "server.pk8.pem", "-pubout"]),
+        "test TLS certificate and key must form a pair"
+    );
     let key = dir.join("server.pk8.pem");
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     (dir.join("ca.pem"), dir.join("server.pem"), key)
