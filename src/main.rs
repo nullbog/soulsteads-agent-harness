@@ -26,6 +26,75 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+#[derive(PartialEq, Eq)]
+enum GoalStatusView {
+    Json(serde_json::Value),
+    Human {
+        goal: soulsteads_harness::journal::goals::Progress,
+        last_check: Option<u128>,
+        recorded_open_run: bool,
+    },
+}
+
+// Use only typed local goal state. A recorded open run is not an owner probe,
+// and an absent open run cannot guarantee that the writer lock will be free.
+fn human_goal_status(
+    session: &str,
+    goal: &soulsteads_harness::journal::goals::Progress,
+    last_check: Option<u128>,
+    recorded_open_run: bool,
+) -> String {
+    use soulsteads_harness::journal::goals::{Disposition, Reason};
+    let disposition = match goal.disposition {
+        Disposition::Runnable => "Runnable",
+        Disposition::Waiting => "Waiting",
+        Disposition::Blocked => "Blocked",
+        Disposition::Cancelled => "Cancelled",
+        Disposition::Verified => "Verified",
+    };
+    let reason = match goal.reason {
+        Some(Reason::IndependentReview) => "independent review is pending",
+        Some(Reason::NoActionableWork) => "no eligible work is ready",
+        Some(Reason::PermissionRequired) => "an operation needs permission",
+        Some(Reason::ReadbackUnavailable) => "no fresh valid Workboard evidence",
+        Some(Reason::UnknownEffect) => "a previous operation has unknown effects",
+        Some(Reason::CumulativeLimit) => "the goal's cumulative limit was reached",
+        Some(Reason::InconclusiveReply) => "the last model reply was inconclusive",
+        Some(Reason::Cancelled) => "the operator cancelled this goal",
+        Some(Reason::Verified) => "independent completion evidence was recorded",
+        Some(Reason::ExecutionStopped) => "execution stopped",
+        None => "no stop reason recorded",
+    };
+    let check = last_check.map_or_else(
+        || "none recorded".into(),
+        |ms| {
+            let ago = soulsteads_harness::events::now_ms().saturating_sub(ms) / 1000;
+            format!("{ago}s ago (Unix ms {ms})")
+        },
+    );
+    let cancellation = if goal.disposition == Disposition::Verified {
+        "unavailable: already verified"
+    } else if goal.disposition == Disposition::Cancelled {
+        "already cancelled"
+    } else if recorded_open_run {
+        "unknown: an open run is recorded; owner liveness was not checked"
+    } else {
+        "eligible if inactive; cancel-goal checks the writer lock"
+    };
+    format!(
+        "Goal {} (session {}, revision {})\n{}: {}.\nLast recorded check (may not have reached Workboard): {}.\nBudget remaining: {} model requests, {} tool calls.\nCancellation: {}.",
+        terminal_safe(&goal.binding.goal_id, false),
+        terminal_safe(session, false),
+        goal.revision,
+        disposition,
+        reason,
+        check,
+        goal.binding.max_requests.saturating_sub(goal.requests_reserved),
+        goal.binding.max_tools.saturating_sub(goal.tools_reserved),
+        cancellation,
+    )
+}
+
 #[derive(Parser)]
 #[command(
     name = "soulsteads-harness",
@@ -258,6 +327,9 @@ enum Cmd {
         /// Poll local metadata for up to 15 seconds, stopping on a terminal goal.
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=15))]
         watch_secs: u64,
+        /// Show local status and budgets in plain language.
+        #[arg(long, conflicts_with = "format")]
+        human: bool,
     },
     /// Compare current workspace files with a pinned independent evaluator manifest.
     VerifyArtifacts {
@@ -784,6 +856,7 @@ async fn main() -> ExitCode {
             | Cmd::Chat { .. }
             | Cmd::Show { human: true, .. }
             | Cmd::Watch { .. }
+            | Cmd::GoalStatus { human: true, .. }
             | Cmd::GoalStatus {
                 format: GoalStatusFormat::Text | GoalStatusFormat::Html,
                 ..
@@ -1392,6 +1465,7 @@ async fn main() -> ExitCode {
             session,
             format,
             watch_secs,
+            human,
         } => {
             use soulsteads_harness::journal::{goals, Record};
             let store = SessionStore::new(&home, &loaded.config.agent.id);
@@ -1419,6 +1493,29 @@ async fn main() -> ExitCode {
                 let result = store.records_with_ts(&session).and_then(|records| {
                 let goal = goals::progress_iter(records.iter().map(|(_, record)| record))?
                     .ok_or_else(|| HarnessError::SessionInvalid("session has no durable goal".into()))?;
+                let mut recorded_open_run_id = None;
+                for (_, record) in &records {
+                    match record {
+                        Record::RunStarted { run_id, .. } => recorded_open_run_id = Some(run_id.as_str()),
+                        Record::RunFinished { run_id, .. } if recorded_open_run_id == Some(run_id.as_str()) => {
+                            recorded_open_run_id = None;
+                        }
+                        _ => {}
+                    }
+                }
+                let terminal = goal.disposition.terminal();
+                if human {
+                    let last_check = records.iter().rev().find_map(|(ts, record)| match record {
+                        Record::GoalEvidence { .. } => Some(*ts),
+                        Record::GoalDecision { decision, .. } if decision == "readback" => Some(*ts),
+                        _ => None,
+                    });
+                    return Ok((GoalStatusView::Human {
+                        goal,
+                        last_check,
+                        recorded_open_run: recorded_open_run_id.is_some(),
+                    }, terminal));
+                }
                 let verification = records.iter().position(|(_, record)| {
                     matches!(record, Record::GoalDisposition {
                         disposition: goals::Disposition::Verified, ..
@@ -1481,16 +1578,6 @@ async fn main() -> ExitCode {
                     reason
                 };
                 let context = config.map(|config| config.operator_context(reason.unwrap_or("")));
-                let mut recorded_open_run_id = None;
-                for (_, record) in &records {
-                    match record {
-                        Record::RunStarted { run_id, .. } => recorded_open_run_id = Some(run_id.as_str()),
-                        Record::RunFinished { run_id, .. } if recorded_open_run_id == Some(run_id.as_str()) => {
-                            recorded_open_run_id = None;
-                        }
-                        _ => {}
-                    }
-                }
                 let usage = soulsteads_harness::usage::SessionUsage::from_record_iter(
                     records.iter().map(|(_, record)| record),
                 );
@@ -1514,12 +1601,29 @@ async fn main() -> ExitCode {
                         "receipt_recorded": reviewer.receipt.is_some(), "state": reviewer.last_state,
                     });
                 }
-                Ok((snapshot, goal.disposition.terminal()))
+                Ok((GoalStatusView::Json(snapshot), terminal))
             });
                 match result {
                     Ok((snapshot, terminal)) => {
                         if previous.as_ref() != Some(&snapshot) {
-                            println!("{snapshot}");
+                            match &snapshot {
+                                GoalStatusView::Json(value) => println!("{value}"),
+                                GoalStatusView::Human {
+                                    goal,
+                                    last_check,
+                                    recorded_open_run,
+                                } => {
+                                    println!(
+                                        "{}",
+                                        human_goal_status(
+                                            &session,
+                                            goal,
+                                            *last_check,
+                                            *recorded_open_run,
+                                        )
+                                    );
+                                }
+                            }
                             if std::io::Write::flush(&mut std::io::stdout()).is_err() {
                                 return ExitCode::from(1);
                             }
@@ -1534,7 +1638,7 @@ async fn main() -> ExitCode {
                         )
                         .await;
                     }
-                    Err(e) => break fail(&e, true),
+                    Err(e) => break fail(&e, jsonl),
                 }
             }
         }

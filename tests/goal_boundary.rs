@@ -1352,6 +1352,82 @@ async fn killed_goal_resume(ambiguous: bool, foreground: bool) {
     assert_eq!(terminal["reason"], "goal_verified");
     assert!(watch.wait().await.unwrap().success());
     assert!(lines.next_line().await.unwrap().is_none());
+
+    // An explicit recheck without credentials stays outside admission.
+    // Current journals retain the exact previously verified state.
+    let journal = setup.session_path(&sid);
+    let before_recheck = std::fs::read(&journal).unwrap();
+    let reads_before = workboard.seen.lock().unwrap().requests.len();
+    let unavailable = invoke()
+        .env_remove("GOAL_TEST_KEY")
+        .args([
+            "--session",
+            &sid,
+            "Check review without the viewer credential",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!unavailable.status.success(), "{unavailable:?}");
+    assert!(String::from_utf8_lossy(&unavailable.stdout).contains("goal_permission_required"));
+    assert_eq!(workboard.seen.lock().unwrap().requests.len(), reads_before);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+
+    assert_eq!(std::fs::read(&journal).unwrap(), before_recheck);
+
+    let status = |human| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.arg("--config")
+            .arg(&config)
+            .arg("--home")
+            .arg(&home)
+            .args(["goal-status", &sid]);
+        if human {
+            cmd.arg("--human");
+        }
+        cmd
+    };
+    let latest = status(false).output().await.unwrap();
+    assert!(latest.status.success(), "{latest:?}");
+    let latest: Value = serde_json::from_slice(&latest.stdout).unwrap();
+    assert_eq!(latest, terminal);
+
+    // Old Harness builds recorded later failed attempts as GoalEvidence.
+    // Exercise an existing journal with such a row without appending it in
+    // the current runtime. The typed empty observation proves no completion.
+    let latest_check = terminal["last_readback_at_ms"].as_u64().unwrap() + 1_000;
+    let legacy = json!({
+        "ts_ms": latest_check,
+        "kind": "goal_evidence",
+        "observation": soulsteads_harness::goal::GoalState::default(),
+    });
+    let mut legacy_bytes = before_recheck.clone();
+    serde_json::to_writer(&mut legacy_bytes, &legacy).unwrap();
+    legacy_bytes.push(b'\n');
+    std::fs::write(&journal, &legacy_bytes).unwrap();
+    let legacy_json = status(false).output().await.unwrap();
+    assert!(legacy_json.status.success(), "{legacy_json:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&legacy_json.stdout).unwrap(),
+        terminal
+    );
+    let view = status(true).output().await.unwrap();
+    assert!(view.status.success(), "{view:?}");
+    let view = String::from_utf8(view.stdout).unwrap();
+    assert!(
+        view.contains("Verified: independent completion evidence was recorded."),
+        "{view}"
+    );
+    assert!(
+        view.lines().any(|line| line
+            .starts_with("Last recorded check (may not have reached Workboard):")
+            && line.ends_with(&format!("(Unix ms {latest_check})."))),
+        "{view}"
+    );
+    assert!(!view.contains("Verified readback"), "{view}");
+    assert_eq!(std::fs::read(&journal).unwrap(), legacy_bytes);
+    std::fs::write(&journal, &before_recheck).unwrap();
+    assert_eq!(workboard.seen.lock().unwrap().requests.len(), reads_before);
     assert_eq!(model.requests.lock().unwrap().len(), 2);
     let store = soulsteads_harness::journal::SessionStore::new(&home, "tester");
     let records = store.records(&sid).unwrap();
@@ -2874,6 +2950,107 @@ async fn the_local_owner_can_cancel_only_the_exact_inactive_goal() {
     let state: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(state["disposition"], "waiting");
     let id = state["goal_id"].as_str().unwrap();
+    let journal = setup.session_path(sid);
+    let original_journal = std::fs::read(&journal).unwrap();
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let spawn_watch = || {
+        invoke()
+            .env_remove("GOAL_TEST_KEY")
+            .args(["goal-status", sid, "--human", "--watch-secs", "8"])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut detached = spawn_watch();
+    let mut first_view = BufReader::new(detached.stdout.take().unwrap()).lines();
+    let line = tokio::time::timeout(std::time::Duration::from_secs(2), first_view.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(line.contains(id), "{line}");
+    drop(first_view);
+    detached.kill().await.unwrap();
+    assert_eq!(std::fs::read(&journal).unwrap(), original_journal);
+    let mut attached = spawn_watch();
+    let mut next_view = BufReader::new(attached.stdout.take().unwrap()).lines();
+    let waiting = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut lines = Vec::new();
+        for _ in 0..5 {
+            lines.push(next_view.next_line().await.unwrap().unwrap());
+        }
+        lines.join("\n")
+    })
+    .await
+    .unwrap();
+    assert!(
+        waiting.contains("Waiting: independent review is pending"),
+        "{waiting}"
+    );
+    assert!(
+        waiting.contains("Last recorded check (may not have reached Workboard)"),
+        "{waiting}"
+    );
+    let requests =
+        state["max_requests"].as_u64().unwrap() - state["requests_reserved"].as_u64().unwrap();
+    let tools = state["max_tools"].as_u64().unwrap() - state["tools_reserved"].as_u64().unwrap();
+    assert!(
+        waiting.contains(&format!(
+            "Budget remaining: {requests} model requests, {tools} tool calls"
+        )),
+        "{waiting}"
+    );
+    assert!(waiting.contains("eligible if inactive"), "{waiting}");
+    assert!(!waiting.contains("next wake"), "{waiting}");
+    assert_eq!(std::fs::read(&journal).unwrap(), original_journal);
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(1100),
+            next_view.next_line()
+        )
+        .await
+        .is_err(),
+        "elapsed time must not repeat the same snapshot"
+    );
+
+    // Add a historical readback row without changing the disposition or budgets.
+    let check_at = state["last_readback_at_ms"].as_u64().unwrap() + 1;
+    let latest_check = json!({
+        "ts_ms": check_at,
+        "kind": "goal_evidence",
+        "observation": soulsteads_harness::goal::GoalState::default(),
+    });
+    let mut check_line = serde_json::to_vec(&latest_check).unwrap();
+    check_line.push(b'\n');
+    {
+        use std::io::Write as _;
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        writer.write_all(&check_line).unwrap();
+    }
+    let updated = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut lines = Vec::new();
+        for _ in 0..5 {
+            lines.push(next_view.next_line().await.unwrap().unwrap());
+        }
+        lines.join("\n")
+    })
+    .await
+    .unwrap();
+    assert!(
+        updated.contains("Waiting: independent review is pending"),
+        "{updated}"
+    );
+    assert!(
+        updated.contains(&format!("(Unix ms {check_at})")),
+        "{updated}"
+    );
+    let mut expected_bytes = original_journal;
+    expected_bytes.extend(check_line);
+    assert_eq!(std::fs::read(&journal).unwrap(), expected_bytes);
     let wrong = uuid::Uuid::new_v4().to_string();
     let refused = invoke()
         .args(["cancel-goal", sid, &wrong])
@@ -2887,6 +3064,25 @@ async fn the_local_owner_can_cancel_only_the_exact_inactive_goal() {
         .await
         .unwrap();
     assert!(first.status.success(), "{first:?}");
+    let final_view = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut lines = Vec::new();
+        while let Some(line) = next_view.next_line().await.unwrap() {
+            lines.push(line);
+        }
+        lines.join("\n")
+    })
+    .await
+    .unwrap();
+    assert!(attached.wait().await.unwrap().success());
+    assert!(
+        final_view.contains("Cancelled: the operator cancelled this goal"),
+        "{final_view}"
+    );
+    assert!(
+        final_view.contains("Cancellation: already cancelled"),
+        "{final_view}"
+    );
+    assert!(!final_view.contains("wbv_fixture_viewer"));
     let again = invoke()
         .args(["cancel-goal", sid, id])
         .output()

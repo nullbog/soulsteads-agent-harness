@@ -163,8 +163,14 @@ A durable goal session cannot be forked as a conversation. Start a new goal
 instead; a fork must not copy evidence without the original goal ownership
 and cumulative budgets.
 
-The JSON status includes `disposition_reason`, a bounded reason such as `independent_review`, the
-last recorded readback time, and known usage coverage. Add
+The JSON status includes `disposition_reason`, a bounded reason such as
+`independent_review`, the last recorded readback time, and known usage coverage.
+Use `--human` for plain-language status, remaining request and tool budgets,
+and advisory cancellation eligibility. The human view's last recorded check
+may be later than completion and may not have reached Workboard. It cannot
+verify an outcome, probe the current owner, grant approval or predict a
+wake time. The JSON, text and HTML formats retain their existing meaning.
+Add
 `--watch-secs 15` to poll only changed local snapshots and stop on a
 terminal state. The open-run ID is recorded history, not proof of a live
 owner. In v1, `owner_live` is null: this view never takes the execution lock
