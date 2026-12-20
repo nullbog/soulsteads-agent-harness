@@ -118,6 +118,9 @@ const E_EXTENDED_CARD: i64 = -32007;
 const E_VERSION: i64 = -32009;
 /// JSON-RPC implementation-defined server error range (used for auth/limits).
 const E_SERVER: i64 = -32000;
+const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
+const BLOCKING_WAIT_TIMEOUT: &str = "BLOCKING_WAIT_TIMEOUT";
 
 struct RpcErr {
     http: u16,
@@ -149,8 +152,8 @@ impl RpcErr {
     fn body(&self, id: &Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "error": {
             "code": self.code, "message": self.message,
-            "data": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                      "reason": self.reason, "domain": "a2a-protocol.org", "metadata": self.meta}]}})
+            "data": [{"@type": ERROR_INFO_TYPE,
+                      "reason": self.reason, "domain": ERROR_INFO_DOMAIN, "metadata": self.meta}]}})
     }
     fn response(&self, id: &Value) -> Response {
         json_response(self.http, &self.body(id))
@@ -1803,7 +1806,7 @@ async fn send_message(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> 
     {
         return Err(rerr(
             E_SERVER,
-            "BLOCKING_WAIT_TIMEOUT",
+            BLOCKING_WAIT_TIMEOUT,
             "The blocking wait expired after task admission. Use GetTask with the returned taskId; do not resubmit.",
         )
         .meta("taskId", adm.task_id)

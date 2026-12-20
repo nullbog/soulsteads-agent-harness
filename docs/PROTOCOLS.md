@@ -199,9 +199,12 @@ literal loopback address and a bearer `token_env` reference. A send needs
 operator approval and carries one short text brief (up to 2048 UTF-8 bytes).
 It does not inherit the coordinator's conversation or tools. A successful
 response contains a task ID, a peer-reported state, a peer-context hash for
-reconciliation and optional bounded untrusted text. With `return_immediately = true` the coordinator can return
-while the peer is still working. A lost or unusable receipt means uncertainty.
-The harness never resends automatically.
+reconciliation and optional bounded untrusted text. With `return_immediately = true`,
+the coordinator can return while the peer is still working. If a blocking send
+receives a correlated `BLOCKING_WAIT_TIMEOUT` from a Harness peer, `a2a_send`
+records a working receipt that `a2a_get_task` or `a2a_wait` can follow.
+A lost or unusable receipt means uncertainty. The harness never resends
+automatically.
 
 For optional task preferences, label peers you have already configured:
 

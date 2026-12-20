@@ -2806,3 +2806,123 @@ async fn list_tasks_timestamp_filter_is_typed_and_accepts_protojson_offsets() {
     }
     t.srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn native_a2a_send_follows_a_blocking_timeout_without_resending() {
+    use axum::{body::Bytes, routing::post, Router};
+    use soulsteads_harness::{events::Event, policy::ApproveAll, RunRequest, RunStatus};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    let reviewer_dir = tempfile::tempdir().unwrap();
+    let (reviewer_model, received, release) =
+        start_with_response_gate(vec![ok(text_body("Review fixture complete."))], 0).await;
+    let mut reviewer_setup = Setup::new(reviewer_dir.path(), &reviewer_model.url);
+    reviewer_setup.tools = &[];
+    let reviewer = start_with(&mut reviewer_setup, "request_timeout_secs = 1").await;
+
+    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider_url = format!("http://{}/v1", provider.local_addr().unwrap());
+    let release = Arc::new(Mutex::new(Some(release)));
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let count = request_count.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |request: Bytes| {
+            let release = release.clone();
+            let step = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let request: Value = serde_json::from_slice(&request).unwrap();
+                let body = match step {
+                    0 => calls_body(&[(
+                        "send",
+                        "a2a_send",
+                        r#"{"peer":"reviewer","brief":"Review the local fixture."}"#,
+                    )]),
+                    1 => {
+                        let response = request["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|message| message["tool_call_id"] == "send")
+                            .and_then(|message| message["content"].as_str())
+                            .unwrap();
+                        let receipt: Value = serde_json::from_str(response).unwrap();
+                        let args = json!({"peer":"reviewer","task_id":receipt["task_id"],"timeout_seconds":5});
+                        release.lock().unwrap().take().unwrap().send(()).unwrap();
+                        calls_body(&[("read", "a2a_wait", &args.to_string())])
+                    }
+                    _ => text_body("The original review was observed."),
+                };
+                ([(axum::http::header::CONTENT_TYPE, "application/json")], body)
+            }
+        }),
+    );
+    let provider = tokio::spawn(async move { axum::serve(provider, app).await.unwrap() });
+    let key = unique_var();
+    std::env::set_var(&key, &reviewer.token);
+    let peers = format!(
+        "[a2a_peers.reviewer]\naddress = '{}'\ntoken_env = '{key}'\n",
+        reviewer.srv.local_addr()
+    );
+    let coordinator_dir = tempfile::tempdir().unwrap();
+    let mut coordinator = Setup::new(coordinator_dir.path(), &provider_url);
+    coordinator.tools = &["a2a_send", "a2a_get_task", "a2a_wait"];
+    coordinator.extra_toml = &peers;
+    let (mut engine, events) = coordinator.engine();
+    engine.approver = Arc::new(ApproveAll);
+    let (result, received) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(
+            engine.run(
+                RunRequest {
+                    task: "Obtain the fixture review.".into(),
+                    session_id: None,
+                    ack_interrupted: vec![],
+                    allow_instruction_change: false,
+                    allow_grants_change: false,
+                },
+                CancellationToken::new(),
+            ),
+            received,
+        )
+    })
+    .await
+    .expect("both coordinator and reviewer respond");
+    received.expect("the reviewer receives the original provider request");
+    let (_, listed) = reviewer.rpc("ListTasks", json!({})).await;
+    std::env::remove_var(key);
+    provider.abort();
+    let _ = provider.await;
+    reviewer.srv.shutdown().await;
+    assert_eq!(reviewer_model.requests.lock().unwrap().len(), 1);
+    assert_eq!(listed["result"]["totalSize"], 1);
+
+    let outputs: Vec<_> = events
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.event {
+            Event::ToolResult {
+                call_id,
+                status,
+                output,
+                ..
+            } => Some((call_id, status, output)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(result.unwrap().status, RunStatus::Completed, "{outputs:?}");
+    assert_eq!(request_count.load(Ordering::SeqCst), 3);
+    let [(send, send_status, send_output), (read, read_status, read_output)] = outputs.as_slice()
+    else {
+        panic!("expected one send and one read: {outputs:?}");
+    };
+    assert_eq!((send.as_str(), send_status.as_str()), ("send", "ok"));
+    assert_eq!((read.as_str(), read_status.as_str()), ("read", "ok"));
+    let receipt: Value = serde_json::from_str(send_output).unwrap();
+    let snapshot: Value = serde_json::from_str(read_output).unwrap();
+    assert_eq!(receipt["task_id"], listed["result"]["tasks"][0]["id"]);
+    assert_eq!(receipt["state"], "TASK_STATE_WORKING");
+    assert!(receipt.get("untrusted_peer_text").is_none());
+    assert_eq!(snapshot["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(snapshot["untrusted_peer_text"], "Review fixture complete.");
+}
