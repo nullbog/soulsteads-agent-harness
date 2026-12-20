@@ -328,9 +328,12 @@ literal loopback address and a bearer `token_env` reference. A send needs
 operator approval and carries one short text brief (up to 2048 UTF-8 bytes).
 It does not inherit the coordinator's conversation or tools. A successful
 response contains a task ID, a peer-reported state, a peer-context hash for
-reconciliation and optional bounded untrusted text. With `return_immediately = true` the coordinator can return
-while the peer is still working. A lost or unusable receipt means uncertainty.
-The harness never resends automatically.
+reconciliation and optional bounded untrusted text. With `return_immediately = true`,
+the coordinator can return while the peer is still working. If a blocking send
+receives a correlated `BLOCKING_WAIT_TIMEOUT` from a Harness peer, `a2a_send`
+records a working receipt that `a2a_get_task` or `a2a_wait` can follow.
+A lost or unusable receipt means uncertainty. The harness never resends
+automatically.
 
 For optional task preferences, label peers you have already configured:
 
@@ -461,6 +464,15 @@ a parent-owned child, automatically advance a goal, or retry a lost send.
 
 ### A2A server
 
+A blocking `SendMessage` (with `returnImmediately: false` or omitted) waits
+for the result up to `[a2a].request_timeout_secs`. If the wait expires
+after admission and the task is still running, the server returns a JSON-RPC
+server error (`-32000`, `BLOCKING_WAIT_TIMEOUT`) instead of a successful
+working-task result. Use `error.data[0].metadata.taskId` with authenticated
+`GetTask` to follow the same task; `contextId` is also included. Do not
+resubmit the message. The task continues under its existing run deadline.
+For an immediate successful admission receipt, set `returnImmediately: true`.
+
 The A2A v1 JSON-RPC server is off by default. It needs
 `[a2a] enabled = true`, a loopback bind and an explicit `token_env`
 holding a bearer of at least 32 visible ASCII characters. Run `a2a serve`
@@ -536,3 +548,18 @@ approval. Bundled scripts are never executed by skill activation.
 
 These supported paths are narrower than full protocol conformance. Check the
 source tests for specific compatibility and limits.
+
+### A2A task list pagination
+
+`ListTasks` orders tasks by latest status timestamp, newest first. With equal
+timestamps, newest admissions come first. `statusTimestampAfter` is inclusive
+and accepts a ProtoJSON timestamp string, including numeric UTC offsets.
+Omitting it or sending null leaves the filter off; wrong types are rejected.
+
+Pass the returned `nextPageToken` unchanged with the same filters. It resumes
+strictly after the last task's returned timestamp and admission order, even if
+that task has been evicted. This is a live list, not a snapshot: new or updated
+tasks that now sort ahead of that boundary are visible on a fresh walk, and
+tasks that have been evicted or no longer match are absent. `totalSize` is the
+current count before applying the cursor. A server restart or changed filters
+invalidate the token; restart the list without `pageToken`.
