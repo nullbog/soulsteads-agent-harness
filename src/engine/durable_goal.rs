@@ -170,6 +170,28 @@ pub(super) async fn preflight(
         return Ok(Some(paused(stop_status(stop), stop_reason(stop))));
     }
 
+    match super::goal_reviewer::check(engine, ctx, cancel, deadline).await? {
+        super::goal_reviewer::Gate::Proceed => {}
+        super::goal_reviewer::Gate::Waiting(reason) => {
+            let result = paused(RunStatus::Blocked, reason);
+            transition(ctx, Disposition::Waiting)?;
+            return Ok(Some(result));
+        }
+        super::goal_reviewer::Gate::Blocked(reason) => {
+            let result = paused(RunStatus::Blocked, reason);
+            transition(ctx, Disposition::Blocked)?;
+            return Ok(Some(result));
+        }
+        super::goal_reviewer::Gate::Stopped(stop) => {
+            let status = stop_status(stop);
+            let result = paused(status, stop_reason(stop));
+            if status == RunStatus::Cancelled {
+                transition(ctx, Disposition::Cancelled)?;
+            }
+            return Ok(Some(result));
+        }
+    }
+
     let mut decision = super::guarded(verifier.check(verifier_state), cancel, deadline).await;
     if let Some(stop) = pre_check(cancel, deadline) {
         decision = Err(stop);
