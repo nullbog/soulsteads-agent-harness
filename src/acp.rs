@@ -469,6 +469,12 @@ pub fn map_outcome(o: &RunOutcome) -> Result<s::PromptResponse, acp::Error> {
     let reason = o.reason.clone().unwrap_or_default();
     let stop = match o.status {
         RunStatus::Completed if reason.contains("finish_reason=length") => s::StopReason::MaxTokens,
+        RunStatus::Failed
+            if reason.contains("finish_reason=content_filter")
+                || reason.contains("response_refusal") =>
+        {
+            s::StopReason::Refusal
+        }
         RunStatus::Completed if reason.contains("finish_reason=content_filter") => {
             s::StopReason::Refusal
         }
@@ -682,6 +688,7 @@ impl Shared {
                 header_name: None,
                 header_value_env: None,
                 ca_file: None,
+                oauth_slot: None,
                 default_approval: crate::policy::ApprovalMode::Ask,
                 tools: Default::default(),
                 // ACP servers can supply arbitrary commands; remote skill

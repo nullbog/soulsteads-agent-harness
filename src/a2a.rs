@@ -16,11 +16,15 @@
 mod client;
 mod receipts;
 mod reconcile;
+pub(crate) use client::reconcile_configured_task;
+pub(crate) use client::valid_task_state;
 pub use client::{get_task as get_peer_task, wait_task as wait_peer_task, TaskReadOutcome};
 pub(crate) use client::{
     SendTool, TaskTool, GET_TOOL, MIN_SEND_OUTPUT, MIN_TASK_OUTPUT, SEND_TOOL, WAIT_TOOL,
 };
 pub use receipts::inspect as inspect_send_receipts;
+pub(crate) use receipts::reconciliation as select_reconciliation;
+pub(crate) use reconcile::authorize as authorize_reconciliation;
 pub use reconcile::{reconcile_peer_task, ReconciledTask};
 
 use crate::config::Loaded;
@@ -560,6 +564,11 @@ fn build_task(
                 r.starts_with("finish_reason=") || r.chars().all(|c| c.is_ascii_lowercase() || c == '_')
             });
             match status.as_str() {
+                "completed" if reason.as_deref().is_some_and(|r| r.starts_with("finish_reason=length")) => (
+                    *ts,
+                    status.clone(),
+                    Some("The provider stopped at its output limit; the answer may be truncated.".into()),
+                ),
                 "completed" => (*ts, status.clone(), None),
                 "cancelled" => (*ts, status.clone(), Some("The task was cancelled.".to_string())),
                 "timed_out" => (*ts, status.clone(), Some("The run exceeded its deadline.".into())),
@@ -588,6 +597,9 @@ fn build_task(
                 ),
                 _ => {
                     let msg = match reason.as_deref() {
+                        Some(r) if r.contains("response_refusal") || r.contains("finish_reason=content_filter") => {
+                            "The provider withheld the response; no answer was produced.".to_string()
+                        }
                         Some(r) if r.starts_with("run interrupted") => "The run was interrupted before it finished; nothing was replayed.".to_string(),
                         // Typed diagnostic (new journals): kind and the HTTP
                         // status from the response line, nothing from prose.

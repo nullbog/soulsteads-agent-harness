@@ -1,3 +1,4 @@
+mod goal_follow;
 mod operator_watch;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -52,8 +53,48 @@ enum ObservedEvent {
     RunFinished,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum OAuthCredentialCommand {
+    Enroll,
+    Refresh,
+    Revoke,
+    Probe,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
+    /// Check pinned MCP OAuth metadata and optionally an existing token binding.
+    McpOauthQualify {
+        /// TOML file with the exact operator-approved URLs and scopes.
+        #[arg(long)]
+        pins: PathBuf,
+        /// Optional dedicated certificate authority for both HTTPS metadata origins.
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
+        /// Owner-only file containing an access token already obtained from this issuer.
+        #[arg(long, requires = "introspection_bearer_file")]
+        access_token_file: Option<PathBuf>,
+        /// Owner-only file with a separate credential for the issuer introspection endpoint.
+        #[arg(long)]
+        introspection_bearer_file: Option<PathBuf>,
+        /// Open an authorization transaction; manually visit the displayed issuer link.
+        #[arg(
+            long,
+            requires = "introspection_bearer_file",
+            conflicts_with = "access_token_file"
+        )]
+        authorize: bool,
+        /// Explicitly manage one private encrypted slot (never used by automatic routes).
+        #[arg(long, value_enum, conflicts_with_all = ["authorize", "access_token_file"], requires_all = ["credential_slot", "vault_key_file", "introspection_bearer_file", "ca_file"])]
+        credential_action: Option<OAuthCredentialCommand>,
+        #[arg(long, requires = "credential_action")]
+        credential_slot: Option<String>,
+        #[arg(long, requires = "credential_action")]
+        vault_key_file: Option<PathBuf>,
+        /// Exact separately pinned closed-world read-only tool. No input arguments.
+        #[arg(long, requires = "credential_action")]
+        probe_tool: Option<String>,
+    },
     /// Install or inspect a local MCP plugin manifest without activating it.
     Plugin {
         #[command(subcommand)]
@@ -123,6 +164,9 @@ enum Cmd {
     /// Serve the Agent Client Protocol (ACP) over stdio. stdout carries protocol
     /// frames only; logs go to stderr.
     Acp,
+    /// Open the configured workspace in Neovim and start the CodeCompanion ACP chat.
+    /// Requires the opt-in adapter described in docs/EDITORS.md.
+    Neovim,
     /// Serve an A2A agent or read a known task from a configured loopback peer.
     A2a {
         #[command(subcommand)]
@@ -130,6 +174,17 @@ enum Cmd {
     },
     /// Read an exact session's durable goal state without inference or a Workboard request.
     GoalStatus { session: String },
+    /// Keep one existing waiting Workboard goal in the foreground.
+    GoalFollow {
+        /// Exact existing durable session for this agent.
+        session: String,
+        /// Stop waiting after this many seconds or the original goal deadline.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
+        wait_seconds: u64,
+        /// Optional continuation instruction supplied before waiting starts.
+        #[arg(long)]
+        task: Option<String>,
+    },
     /// List this agent's sessions.
     Sessions,
     /// Summarise one session journal (stable JSON on stdout). Read-only.
@@ -407,6 +462,49 @@ fn default_home() -> PathBuf {
         .join(".local/share/soulsteads-harness")
 }
 
+fn launch_neovim(
+    loaded: &soulsteads_harness::config::Loaded,
+    config: &std::path::Path,
+    home: &std::path::Path,
+) -> Result<(), HarnessError> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+
+    let caller_dir = std::env::current_dir()?;
+    let requested = match &loaded.config.grants.workspace {
+        Some(workspace) => workspace.clone(),
+        None => caller_dir.clone(),
+    };
+    let workspace = permitted_workspace(loaded, &requested)?;
+    // Same PATH order as a normal editor launch, but never search relative to
+    // the workspace we are about to enter instead of the invoking directory.
+    let path = std::env::var_os("PATH");
+    let editor = path
+        .as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| caller_dir.join(dir).join("nvim"))
+        .find(|path| {
+            let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: access reads a live, NUL-terminated C string.
+            path.is_file() && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+        })
+        .ok_or_else(|| HarnessError::Io("could not start Neovim: nvim not found on PATH".into()))?;
+    // Resolve relative inputs before the editor changes to the project directory.
+    let error = std::process::Command::new(editor)
+        .args(["-c", "CodeCompanionChat adapter=nativeHarness"])
+        .current_dir(workspace)
+        .env("SOULSTEADS_HARNESS_BIN", std::env::current_exe()?)
+        .env("SOULSTEADS_HARNESS_CONFIG", std::path::absolute(config)?)
+        .env("SOULSTEADS_HARNESS_HOME", std::path::absolute(home)?)
+        .exec();
+    Err(HarnessError::Io(format!(
+        "could not start Neovim (nvim on PATH): {error}"
+    )))
+}
+
 fn fail(e: &HarnessError, jsonl: bool) -> ExitCode {
     let line = e.to_json().to_string();
     if jsonl {
@@ -455,12 +553,109 @@ async fn main() -> ExitCode {
             Err(e) => fail(&e, true),
         };
     }
+    if let Cmd::McpOauthQualify {
+        pins,
+        ca_file,
+        access_token_file,
+        introspection_bearer_file,
+        authorize,
+        credential_action,
+        credential_slot,
+        vault_key_file,
+        probe_tool,
+    } = &cli.cmd
+    {
+        let cancel = CancellationToken::new();
+        let signal = cancel.clone();
+        let watch = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                signal.cancel();
+            }
+        });
+        let publish_link = |url: &str| {
+            use std::io::Write;
+            let mut stderr = std::io::stderr().lock();
+            writeln!(
+                stderr,
+                "Open this pinned issuer authorization link locally:\n{url}"
+            )?;
+            stderr.flush()
+        };
+        let result = if let Some(action) = credential_action {
+            use soulsteads_harness::mcp_oauth::{CredentialAction, CredentialOptions};
+            let action = match (action, probe_tool.as_deref()) {
+                (OAuthCredentialCommand::Enroll, None) => Ok(CredentialAction::Enroll),
+                (OAuthCredentialCommand::Refresh, None) => Ok(CredentialAction::Refresh),
+                (OAuthCredentialCommand::Revoke, None) => Ok(CredentialAction::Revoke),
+                (OAuthCredentialCommand::Probe, Some(tool)) => Ok(CredentialAction::Probe { tool }),
+                _ => Err(std::io::Error::other("only a probe requires --probe-tool")),
+            };
+            match action {
+                Ok(action) => {
+                    soulsteads_harness::mcp_oauth::qualify_credential_lifecycle(
+                        pins,
+                        ca_file.as_deref().expect("Clap requires pinned CA"),
+                        &CredentialOptions {
+                            home: &home,
+                            slot: credential_slot.as_deref().expect("Clap requires slot"),
+                            key_file: vault_key_file.as_deref().expect("Clap requires key file"),
+                            issuer_credential: introspection_bearer_file
+                                .as_deref()
+                                .expect("Clap requires issuer credential"),
+                            action,
+                        },
+                        &cancel,
+                        publish_link,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            }
+        } else if *authorize {
+            soulsteads_harness::mcp_oauth::qualify_authorization_code(
+                pins,
+                ca_file.as_deref(),
+                introspection_bearer_file
+                    .as_deref()
+                    .expect("Clap requires issuer credential"),
+                &cancel,
+                publish_link,
+            )
+            .await
+        } else if introspection_bearer_file.is_some() && access_token_file.is_none() {
+            Err(std::io::Error::other(
+                "--introspection-bearer-file requires --access-token-file or --authorize",
+            ))
+        } else {
+            soulsteads_harness::mcp_oauth::qualify_with_binding(
+                pins,
+                ca_file.as_deref(),
+                access_token_file
+                    .as_deref()
+                    .zip(introspection_bearer_file.as_deref()),
+                &cancel,
+            )
+            .await
+        };
+        watch.abort();
+        return match result {
+            Ok(summary) => {
+                println!("{}", json!(summary));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("MCP OAuth qualification refused: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let jsonl = !matches!(
         &cli.cmd,
         Cmd::Run {
             format: Format::Text,
             ..
         } | Cmd::Acp
+            | Cmd::Neovim
             | Cmd::A2a { .. }
             | Cmd::Chat { .. }
             | Cmd::Show { human: true, .. }
@@ -483,6 +678,28 @@ async fn main() -> ExitCode {
         Ok(l) => l,
         Err(e) => return fail(&e, jsonl),
     };
+    if loaded
+        .config
+        .mcp_servers
+        .iter()
+        .any(|server| server.oauth_slot.is_some())
+        && !matches!(
+            &cli.cmd,
+            Cmd::Run { .. }
+                | Cmd::Chat { .. }
+                | Cmd::Sessions
+                | Cmd::Show { .. }
+                | Cmd::Observe { .. }
+        )
+    {
+        return fail(
+            &HarnessError::Config(
+                "OAuth MCP slots are available only to local run/chat and session inspection"
+                    .into(),
+            ),
+            jsonl,
+        );
+    }
     if loaded.config.trusted_launch.is_some()
         && !matches!(
             &cli.cmd,
@@ -502,7 +719,9 @@ async fn main() -> ExitCode {
         );
     }
     match cli.cmd {
-        Cmd::Plugin { .. } => unreachable!("handled without an agent config"),
+        Cmd::Plugin { .. } | Cmd::McpOauthQualify { .. } => {
+            unreachable!("handled without an agent config")
+        }
         Cmd::McpSkills { cmd } => {
             let cancel = CancellationToken::new();
             let signal_cancel = cancel.clone();
@@ -687,6 +906,10 @@ async fn main() -> ExitCode {
             .await
         }
         Cmd::Acp => match soulsteads_harness::acp::serve_stdio(loaded, home).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e, false),
+        },
+        Cmd::Neovim => match launch_neovim(&loaded, &cfg_path, &home) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e, false),
         },
@@ -886,6 +1109,14 @@ async fn main() -> ExitCode {
                 Err(e) => fail(&e, true),
             }
         }
+        Cmd::GoalFollow {
+            session,
+            wait_seconds,
+            task,
+        } => match goal_follow::run(&cfg_path, &home, session, wait_seconds, task).await {
+            Ok(status) => ExitCode::from(exit_code(status)),
+            Err(error) => fail(&error, true),
+        },
         Cmd::GoalStatus { session } => {
             use soulsteads_harness::journal::{goals, Record};
             let store = SessionStore::new(&home, &loaded.config.agent.id);
@@ -895,14 +1126,21 @@ async fn main() -> ExitCode {
                 let ts = records.iter().rev().find_map(|(ts, record)| {
                     matches!(record, Record::GoalEvidence { .. }).then_some(*ts)
                 });
-                Ok(json!({
+                let mut snapshot = json!({
                     "type": "durable_goal_status", "version": 1, "session_id": session,
                     "goal_id": goal.binding.goal_id, "disposition": goal.disposition,
                     "revision": goal.revision, "deadline_ms": goal.binding.deadline_ms,
                     "requests_reserved": goal.requests_reserved, "max_requests": goal.binding.max_requests,
                     "tools_reserved": goal.tools_reserved, "max_tools": goal.binding.max_tools,
                     "last_readback_at_ms": ts,
-                }))
+                });
+                if let Some(reviewer) = &goal.reviewer {
+                    snapshot["reviewer"] = json!({
+                        "peer": reviewer.dispatch.peer, "attempt_id": reviewer.dispatch.attempt_id,
+                        "receipt_recorded": reviewer.receipt.is_some(), "state": reviewer.last_state,
+                    });
+                }
+                Ok(snapshot)
             });
             match result {
                 Ok(snapshot) => {

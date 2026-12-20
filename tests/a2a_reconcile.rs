@@ -17,11 +17,15 @@ use tokio::{
 
 const TOKEN: &str = "synthetic-recovery-key-local-only";
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const ACK_TEXT: &str = "Synthetic acknowledgement marker.";
 
 struct Peer {
     address: std::net::SocketAddr,
     seen: Arc<Mutex<Vec<String>>>,
     notify_on_send: Arc<Notify>,
+    get_task_entered: Arc<Notify>,
+    release_get_task: Arc<Notify>,
+    pause_get_task: Arc<std::sync::atomic::AtomicBool>,
     change_context: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -31,9 +35,18 @@ async fn peer(hold_ack: bool) -> Peer {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let wait = Arc::new(Notify::new());
     let change_context = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let get_task_entered = Arc::new(Notify::new());
+    let release_get_task = Arc::new(Notify::new());
+    let pause_get_task = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (requests, notify, context) = (seen.clone(), wait.clone(), change_context.clone());
+    let (entered, release, pause) = (
+        get_task_entered.clone(),
+        release_get_task.clone(),
+        pause_get_task.clone(),
+    );
     let app = Router::new().route("/a2a", post(move |headers: HeaderMap, body: Bytes| {
         let (requests, notify, context) = (requests.clone(), notify.clone(), context.clone());
+        let (entered, release, pause) = (entered.clone(), release.clone(), pause.clone());
         async move {
             assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
             let rpc: Value = serde_json::from_slice(&body).unwrap();
@@ -47,10 +60,18 @@ async fn peer(hold_ack: bool) -> Peer {
                     if hold_ack {
                         std::future::pending::<()>().await;
                     }
+                    task["status"]["message"] = json!({
+                        "messageId":"ack-message", "contextId":"stable-context",
+                        "taskId":"test-task", "role":"ROLE_AGENT", "parts":[{"text":ACK_TEXT}]
+                    });
                     json!({"task":task})
                 }
                 "GetTask" => {
                     assert_eq!(rpc["params"]["id"], "test-task");
+                    if pause.load(std::sync::atomic::Ordering::Relaxed) {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
                     if context.load(std::sync::atomic::Ordering::Relaxed) {
                         task["contextId"] = "wrong-context".into();
                     }
@@ -68,6 +89,9 @@ async fn peer(hold_ack: bool) -> Peer {
         address,
         seen,
         notify_on_send: wait,
+        get_task_entered,
+        release_get_task,
+        pause_get_task,
         change_context,
     }
 }
@@ -90,6 +114,26 @@ fn config(
     file
 }
 
+fn route_config(
+    dir: &Path,
+    model: &FakeServer,
+    preferred: &Peer,
+    alternate: &Peer,
+    hint: &str,
+    primary_token_env: &str,
+) -> PathBuf {
+    let mut setup = Setup::new(dir, &model.url);
+    let extra = format!(
+        "[a2a_peers.reviewer]\naddress = '{}'\ntoken_env = '{primary_token_env}'\n\n[a2a_peers.alternate]\naddress = '{}'\ntoken_env = 'RECOVERY_PEER_TOKEN'\n\n[a2a_preferences]\nreview = '{hint}'\n",
+        preferred.address, alternate.address,
+    );
+    setup.extra_toml = &extra;
+    setup.tools = &["a2a_send", "a2a_get_task"];
+    let file = dir.join("agent.toml");
+    std::fs::write(&file, setup.toml()).unwrap();
+    file
+}
+
 fn cli(dir: &Path, cfg: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
     command.args([
@@ -99,6 +143,7 @@ fn cli(dir: &Path, cfg: &Path) -> Command {
         dir.join("home").to_str().unwrap(),
     ]);
     command.env("RECOVERY_PEER_TOKEN", TOKEN);
+    command.env_remove("UNSET_A2A_TEST_CREDENTIAL");
     command
 }
 
@@ -177,6 +222,105 @@ fn assert_reason(result: (bool, Value), reason: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn route_hints_do_not_replace_explicit_selection_or_approval() {
+    for (selected, approve, denial, sends) in [
+        ("missing", true, Some("unconfigured A2A peer"), 0),
+        (
+            "reviewer",
+            true,
+            Some("A2A peer bearer environment value is missing or invalid"),
+            0,
+        ),
+        ("alternate", false, None, 0),
+        ("alternate", true, None, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let preferred = peer(false).await;
+        let alternate = peer(false).await;
+        let args = json!({"peer": selected, "brief": "Review the local fixture only.", "return_immediately": true});
+        let model = start(vec![
+            ok(calls_body(&[(
+                "route-review",
+                "a2a_send",
+                &args.to_string(),
+            )])),
+            ok(text_body("Finished checking the configured route.")),
+        ])
+        .await;
+        let cfg = route_config(
+            dir.path(),
+            &model,
+            &preferred,
+            &alternate,
+            "reviewer",
+            "UNSET_A2A_TEST_CREDENTIAL",
+        );
+        let mut cmd = cli(dir.path(), &cfg);
+        cmd.arg("run").kill_on_drop(true);
+        if approve {
+            cmd.arg("--approve-ask");
+        }
+        let output = tokio::time::timeout(ACK_TIMEOUT, cmd.arg("Review this repository.").output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let session = serde_json::from_str::<Value>(stdout.lines().next().unwrap()).unwrap();
+        let path = Setup::new(dir.path(), &model.url)
+            .session_path(session["session_id"].as_str().unwrap());
+        let journal = std::fs::read_to_string(path).unwrap();
+        let tasks = model.requests.lock().unwrap();
+        assert_eq!(tasks.len(), 2);
+        let wire: Value = serde_json::from_str(&tasks[0]).unwrap();
+        let tools = wire["tools"].as_array().unwrap();
+        let send = tools
+            .iter()
+            .find(|v| v["function"]["name"] == "a2a_send")
+            .unwrap();
+        assert!(
+            send["function"]["parameters"]["properties"]["peer"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("review: reviewer")
+        );
+        assert!(!stdout.contains(TOKEN) && !journal.contains(TOKEN));
+        assert!(preferred.seen.lock().unwrap().is_empty(), "{selected}");
+        assert_eq!(alternate.seen.lock().unwrap().len(), sends, "{selected}");
+        let records: Vec<Value> = journal
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let record_count = |kind| records.iter().filter(|r| r["kind"] == kind).count();
+        assert_eq!(record_count("tool_attempt"), sends, "{journal}");
+        if let Some(reason) = denial {
+            assert_eq!(record_count("approval_decision"), 0, "{journal}");
+            assert!(
+                tasks[1].contains(reason),
+                "second provider request did not report denial"
+            );
+        }
+        if !approve {
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r["kind"] == "approval_decision" && r["decision"] == "deny"),
+                "{journal}"
+            );
+        }
+        if sends == 1 {
+            assert_eq!(*alternate.seen.lock().unwrap(), ["SendMessage"]);
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r["kind"] == "approval_decision" && r["decision"] == "allow"),
+                "{journal}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn killed_after_ack_reconciles_same_task_once_and_never_sends_again() {
     let dir = tempfile::tempdir().unwrap();
     let peer = peer(false).await;
@@ -191,6 +335,7 @@ async fn killed_after_ack_reconciles_same_task_once_and_never_sends_again() {
     let sent = receipt(dir.path(), &cfg, &session).await;
     let attempt = sent["attempt_id"].as_str().unwrap();
     assert_eq!(sent["task_id"], "test-task");
+    assert!(model.requests.lock().unwrap()[1].contains(ACK_TEXT));
     assert_reason(
         reconcile(dir.path(), &cfg, &session, attempt).await,
         "locked",
@@ -257,17 +402,19 @@ async fn killed_after_ack_reconciles_same_task_once_and_never_sends_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn killed_after_dispatch_without_ack_never_guesses_task_or_resends() {
     let dir = tempfile::tempdir().unwrap();
-    let peer = peer(true).await;
+    let preferred = peer(true).await;
+    let alternate = peer(false).await;
     let model = start(model_schedule()).await;
-    let cfg = config(
+    let cfg = route_config(
         dir.path(),
         &model,
-        peer.address,
-        &["a2a_send", "a2a_get_task"],
-        "",
+        &preferred,
+        &alternate,
+        "reviewer",
+        "RECOVERY_PEER_TOKEN",
     );
     let (mut child, session) = coordinator(dir.path(), &cfg).await;
-    tokio::time::timeout(ACK_TIMEOUT, peer.notify_on_send.notified())
+    tokio::time::timeout(ACK_TIMEOUT, preferred.notify_on_send.notified())
         .await
         .unwrap();
     child.kill().await.unwrap();
@@ -275,11 +422,21 @@ async fn killed_after_dispatch_without_ack_never_guesses_task_or_resends() {
     let sent = receipt(dir.path(), &cfg, &session).await;
     assert_eq!(sent["outcome"], "unknown");
     let attempt = sent["attempt_id"].as_str().unwrap();
+    let updated_hint = route_config(
+        dir.path(),
+        &model,
+        &preferred,
+        &alternate,
+        "alternate",
+        "RECOVERY_PEER_TOKEN",
+    );
     assert_reason(
-        reconcile(dir.path(), &cfg, &session, attempt).await,
+        reconcile(dir.path(), &updated_hint, &session, attempt).await,
         "dispatch_unknown",
     );
-    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
+    assert_eq!(*preferred.seen.lock().unwrap(), ["SendMessage"]);
+    assert!(alternate.seen.lock().unwrap().is_empty());
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -322,4 +479,435 @@ async fn cancelled_parent_refuses_recovery_even_with_a_receipt() {
         "parent_cancelled",
     );
     assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
+}
+
+struct GoalBoard {
+    address: std::net::SocketAddr,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    stale_approval: Arc<std::sync::atomic::AtomicBool>,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+    hold_read: Arc<std::sync::atomic::AtomicBool>,
+    read_entered: Arc<Notify>,
+    release_read: Arc<Notify>,
+}
+
+async fn goal_board() -> GoalBoard {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = done.clone();
+    let stale_approval = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stale = stale_approval.clone();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hold_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read_entered = Arc::new(Notify::new());
+    let release_read = Arc::new(Notify::new());
+    let (count, hold, entered, release) = (
+        reads.clone(),
+        hold_read.clone(),
+        read_entered.clone(),
+        release_read.clone(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new().route("/api/issues/DEMO-1", axum::routing::get(move |headers: HeaderMap| {
+        let state = state.clone();
+        let stale = stale.clone();
+        let (count, hold, entered, release) =
+            (count.clone(), hold.clone(), entered.clone(), release.clone());
+        async move {
+            assert_eq!(headers["authorization"], "Bearer wbv_reviewer_fixture");
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if hold.load(std::sync::atomic::Ordering::Relaxed) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            let (state, revision, reviewed_submission) =
+                if !state.load(std::sync::atomic::Ordering::Relaxed) {
+                    ("in_review", 1, "evidence")
+                } else if stale.load(std::sync::atomic::Ordering::Relaxed) {
+                    ("done", 2, "superseded-evidence")
+                } else {
+                    ("done", 3, "evidence")
+                };
+            ([("content-type","application/json")], json!({
+                "issue":{"project":"DEMO","key":"DEMO-1","kind":"epic","created_at":123,"revision":revision,
+                    "state":state,"parent":null,"assignee":"worker",
+                    "submission":{"id":"evidence","actor":"worker"},
+                    "review":{"approved":true,"actor":"independent","submission_id":reviewed_submission}
+                },
+                "children":[], "blockers":[]
+            }).to_string())
+        }
+    }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    GoalBoard {
+        address,
+        done,
+        stale_approval,
+        reads,
+        hold_read,
+        read_entered,
+        release_read,
+    }
+}
+
+fn goal_config(
+    dir: &Path,
+    model: &FakeServer,
+    peer: std::net::SocketAddr,
+    board: &GoalBoard,
+) -> PathBuf {
+    goal_config_with_policy(dir, model, peer, board, &["a2a_send", "a2a_get_task"], "")
+}
+
+fn goal_config_with_policy(
+    dir: &Path,
+    model: &FakeServer,
+    peer: std::net::SocketAddr,
+    board: &GoalBoard,
+    tools: &[&str],
+    approval: &str,
+) -> PathBuf {
+    let cfg = config(dir, model, peer, tools, approval);
+    let original = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{original}\n[goal]\nurl='http://{}'\nviewer_key_env='WORKBOARD_REVIEWER_FIXTURE'\nproject='DEMO'\nepic='DEMO-1'\ncreated_at=123\nworker='worker'\nindependent_reviewer='reviewer'\n", board.address)).unwrap();
+    cfg
+}
+
+fn goal_cli(dir: &Path, cfg: &Path) -> Command {
+    let mut command = cli(dir, cfg);
+    command.env("WORKBOARD_REVIEWER_FIXTURE", "wbv_reviewer_fixture");
+    command
+}
+
+async fn resume_goal(dir: &Path, cfg: &Path, session: &str, flags: &[&str]) -> (i32, String) {
+    let output = goal_cli(dir, cfg)
+        .args(["run", "--session", session])
+        .args(flags)
+        .arg("Continue the goal using its existing reviewer.")
+        .output()
+        .await
+        .unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_goal_restart_repairs_receipt_and_only_workboard_can_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer(false).await;
+    let board = goal_board().await;
+    let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+    let cfg = goal_config(dir.path(), &model, peer.address, &board);
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, followup)
+        .await
+        .unwrap()
+        .unwrap();
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    peer.pause_get_task
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let first = goal_cli(dir.path(), &cfg)
+        .args([
+            "run",
+            "--session",
+            &session,
+            "Recover the existing reviewer.",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(ACK_TIMEOUT, peer.get_task_entered.notified())
+        .await
+        .expect("first resume must hold the writer while reading the reviewer");
+    let competing = tokio::time::timeout(
+        ACK_TIMEOUT,
+        goal_cli(dir.path(), &cfg)
+            .args(["run", "--session", &session, "Competing resume."])
+            .output(),
+    )
+    .await
+    .expect("a concurrent resume cannot wait for a new grant")
+    .unwrap();
+    peer.release_get_task.notify_one();
+    assert!(!competing.status.success());
+    let refusal = String::from_utf8_lossy(&competing.stdout).to_string()
+        + &String::from_utf8_lossy(&competing.stderr);
+    assert!(refusal.contains("session_locked"), "{refusal}");
+    let first = tokio::time::timeout(ACK_TIMEOUT, first.wait_with_output())
+        .await
+        .expect("first resume must finish after its read")
+        .unwrap();
+    assert!(!first.status.success());
+    let output = String::from_utf8(first.stdout).unwrap();
+    assert!(output.contains("goal_awaiting_review"), "{output}");
+    assert!(!output.contains("Independent peer report."));
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    let output = goal_cli(dir.path(), &cfg)
+        .args(["goal-status", &session])
+        .output()
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state["tools_reserved"], 2);
+    assert_eq!(state["reviewer"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(state["reviewer"]["receipt_recorded"], true);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+
+    board
+        .stale_approval
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    board.done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (code, output) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+    assert_ne!(code, 0, "{output}");
+    assert!(output.contains("goal_evidence_unavailable"), "{output}");
+    assert!(!output.contains("goal_verified"), "{output}");
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+
+    board
+        .stale_approval
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let (code, output) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("goal_verified"), "{output}");
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    let path = dir
+        .path()
+        .join("home/agents/tester/sessions")
+        .join(format!("{session}.jsonl"));
+    let journal = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        journal
+            .matches("\"kind\":\"goal_reviewer_dispatch_reserved\"")
+            .count(),
+        1
+    );
+    assert_eq!(
+        journal
+            .matches("\"kind\":\"goal_reviewer_receipt\"")
+            .count(),
+        1
+    );
+    assert!(!journal.contains("Independent peer report."));
+    let requests = model.requests.lock().unwrap();
+    let in_journal = journal.contains(ACK_TEXT);
+    let in_model = requests.iter().any(|request| request.contains(ACK_TEXT));
+    assert!(
+        !in_journal && !in_model,
+        "reviewer acknowledgement leaked text: journal={in_journal}, model={in_model}"
+    );
+    let followup: Value = serde_json::from_str(&requests[1]).unwrap();
+    let tool_result = followup["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "send-review")
+        .expect("model receives the original send result");
+    let ack: Value = serde_json::from_str(tool_result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        ack,
+        json!({"task_id":"test-task", "state":"TASK_STATE_WORKING",
+            "peer_context_sha256":soulsteads_harness::instructions::sha256_hex(b"a2a-context:v1:stable-context")})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_goal_killed_after_reviewer_observation_does_not_repeat_the_read() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let peer = peer(false).await;
+    let board = goal_board().await;
+    let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+    let cfg = goal_config(dir.path(), &model, peer.address, &board);
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, followup)
+        .await
+        .unwrap()
+        .unwrap();
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    board.hold_read.store(true, Relaxed);
+    let mut resuming = goal_cli(dir.path(), &cfg)
+        .args([
+            "run",
+            "--session",
+            &session,
+            "Recover the recorded reviewer.",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(ACK_TIMEOUT, board.read_entered.notified())
+        .await
+        .expect("the board check only starts after the terminal reviewer result is recorded");
+    let journal = dir
+        .path()
+        .join(format!("home/agents/tester/sessions/{session}.jsonl"));
+    let prefix = std::fs::read_to_string(&journal).unwrap();
+    let count_kind = |text: &str, key: &str| {
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| row["kind"] == key)
+            .count()
+    };
+    assert_eq!(count_kind(&prefix, "goal_reviewer_observed"), 1);
+    assert!(!prefix.contains("Independent peer report."));
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    assert_eq!(board.reads.load(Relaxed), 1);
+    resuming.kill().await.unwrap();
+    resuming.wait().await.unwrap();
+    board.hold_read.store(false, Relaxed);
+    board.release_read.notify_one();
+
+    // A terminal peer result must not substitute for the current review. A
+    // stale submission is still unsafe after both process interruptions.
+    board.done.store(true, Relaxed);
+    board.stale_approval.store(true, Relaxed);
+    let (code, output) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+    assert_ne!(code, 0, "{output}");
+    assert!(output.contains("goal_evidence_unavailable"), "{output}");
+    assert_eq!(board.reads.load(Relaxed), 2);
+
+    board.stale_approval.store(false, Relaxed);
+    let (code, output) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("goal_verified"), "{output}");
+    assert_eq!(board.reads.load(Relaxed), 3);
+    assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage", "GetTask"]);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+
+    let journal = std::fs::read_to_string(journal).unwrap();
+    assert!(journal.starts_with(&prefix));
+    assert_eq!(count_kind(&journal, "goal_reviewer_observed"), 1);
+    assert_eq!(count_kind(&journal, "goal_reviewer_receipt"), 1);
+    assert_eq!(count_kind(&journal, "goal_reviewer_read_reserved"), 1);
+    assert!(!journal.contains("Independent peer report."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_goal_unknown_ack_and_cancelled_parent_never_read_or_resend() {
+    for lose_ack in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = peer(lose_ack).await;
+        let board = goal_board().await;
+        let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+        let cfg = goal_config(dir.path(), &model, peer.address, &board);
+        let (mut child, session) = coordinator(dir.path(), &cfg).await;
+        if lose_ack {
+            tokio::time::timeout(ACK_TIMEOUT, peer.notify_on_send.notified())
+                .await
+                .unwrap();
+            child.kill().await.unwrap();
+        } else {
+            tokio::time::timeout(ACK_TIMEOUT, followup)
+                .await
+                .unwrap()
+                .unwrap();
+            let pid = child.id().unwrap().to_string();
+            assert!(std::process::Command::new("kill")
+                .args(["-INT", &pid])
+                .status()
+                .unwrap()
+                .success());
+        }
+        tokio::time::timeout(ACK_TIMEOUT, child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let (code, output) = resume_goal(dir.path(), &cfg, &session, &[]).await;
+        assert_ne!(0, code, "{output}");
+        assert!(
+            output.contains(if lose_ack {
+                "interrupted_effect"
+            } else {
+                "goal_cancelled"
+            }),
+            "{output}"
+        );
+        assert_eq!(*peer.seen.lock().unwrap(), ["SendMessage"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_goal_refuses_a_changed_reviewer_even_when_grant_changes_are_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = peer(false).await;
+    let replacement = peer(false).await;
+    let board = goal_board().await;
+    let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+    let cfg = goal_config(dir.path(), &model, original.address, &board);
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, followup)
+        .await
+        .unwrap()
+        .unwrap();
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    let cfg = goal_config(dir.path(), &model, replacement.address, &board);
+    let (code, output) = resume_goal(dir.path(), &cfg, &session, &["--allow-grants-change"]).await;
+    assert_ne!(code, 0, "{output}");
+    assert!(output.contains("peer_changed"), "{output}");
+    assert_eq!(*original.seen.lock().unwrap(), ["SendMessage"]);
+    assert!(replacement.seen.lock().unwrap().is_empty());
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_goal_refuses_revoked_reviewer_read_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let reviewer = peer(false).await;
+    let board = goal_board().await;
+    let (model, followup, _hold) = start_with_response_gate(model_schedule(), 1).await;
+    let cfg = goal_config(dir.path(), &model, reviewer.address, &board);
+    let (mut child, session) = coordinator(dir.path(), &cfg).await;
+    tokio::time::timeout(ACK_TIMEOUT, followup)
+        .await
+        .unwrap()
+        .unwrap();
+    let sent = receipt(dir.path(), &cfg, &session).await;
+    assert_eq!(sent["task_id"], "test-task");
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+
+    let both_tools = ["a2a_send", "a2a_get_task"];
+    for (tools, approval, reason) in [
+        (&["a2a_send"][..], "", "config_invalid"),
+        (
+            &both_tools[..],
+            "approval = { a2a_get_task = 'deny' }",
+            "read_permission_required",
+        ),
+    ] {
+        let restricted = goal_config_with_policy(
+            dir.path(),
+            &model,
+            reviewer.address,
+            &board,
+            tools,
+            approval,
+        );
+        let (code, output) = resume_goal(
+            dir.path(),
+            &restricted,
+            &session,
+            &["--allow-grants-change"],
+        )
+        .await;
+        assert_ne!(code, 0, "{output}");
+        assert!(output.contains(reason), "{output}");
+        assert!(!output.contains("goal_verified"), "{output}");
+        assert_eq!(*reviewer.seen.lock().unwrap(), ["SendMessage"]);
+        assert_eq!(model.requests.lock().unwrap().len(), 2);
+    }
 }
