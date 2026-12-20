@@ -222,6 +222,8 @@ See the [Workboard team example](../examples/workboard-team/README.md) for an
 operator-run workflow that publishes exact small artifacts from separately
 assigned workers and checks their current receipts before independent review.
 
+For goals without Workboard, see [Verify one local artifact](LOCAL-GOALS.md).
+
 ## Resume an independent A2A reviewer
 
 To enable one independent reviewer for a new goal, add

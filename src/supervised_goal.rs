@@ -91,7 +91,12 @@ fn scope(loaded: &mut Loaded, home: &Path, sel: &Selection) -> Result<(Scope, Fi
         .map(|path| FileIdentity::at(&path))
         .transpose()?;
     let cfg = &loaded.config;
-    let Some(goal) = cfg.goal.as_ref().filter(|goal| goal.wait_for_review) else {
+    let Some(goal) = cfg
+        .goal
+        .as_ref()
+        .and_then(soulsteads_harness::goal::GoalConfig::workboard)
+        .filter(|goal| goal.wait_for_review)
+    else {
         return Err(refusal(
             "--recover-once requires [goal] wait_for_review = true",
         ));

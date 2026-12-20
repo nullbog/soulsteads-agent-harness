@@ -39,14 +39,7 @@ pub(super) fn bind(
     }
     let verifier_sha256 = sha256_hex(goal.identity().as_bytes());
     if let Some(progress) = existing {
-        if progress.binding.verifier_sha256 != verifier_sha256
-            || progress.binding.max_requests != limits.max_turns
-            || progress.binding.max_tools != limits.max_tool_calls
-        {
-            return Err(invalid(
-                "goal verifier or cumulative budgets changed; use a new session",
-            ));
-        }
+        check_binding(engine, &progress, &verifier_sha256)?;
         return Ok(Some(progress));
     }
     if resumed {
@@ -67,6 +60,100 @@ pub(super) fn bind(
         binding: binding.clone(),
     })?;
     Ok(Some(Progress::new(binding)))
+}
+
+fn check_binding(
+    engine: &Engine,
+    goal: &Progress,
+    verifier_sha256: &str,
+) -> Result<(), HarnessError> {
+    let limits = &engine.policy.limits;
+    if goal.binding.verifier_sha256 != verifier_sha256
+        || goal.binding.max_requests != limits.max_turns
+        || goal.binding.max_tools != limits.max_tool_calls
+    {
+        return Err(invalid(
+            "goal verifier or cumulative budgets changed; use a new session",
+        ));
+    }
+    Ok(())
+}
+
+/// Verify a terminal local artifact under the current invocation's read
+/// deadline. This path never opens the session writer or raises the deadline
+/// or budget that governs any actual work.
+pub(super) async fn verified_local_readback(
+    engine: &Engine,
+    request: &super::RunRequest,
+    session_id: &str,
+    cancel: &CancellationToken,
+    read_deadline: Instant,
+) -> Result<Option<RunOutcome>, HarnessError> {
+    let Some(verifier @ crate::goal::GoalVerifier::LocalArtifact(_)) = &engine.goal else {
+        return Ok(None);
+    };
+    let Ok(records) = engine.store.records(session_id) else {
+        // Not eligible for the read-only path. Preserve ordinary recovery
+        // behavior and its existing corruption diagnostics.
+        return Ok(None);
+    };
+    let Some(goal) =
+        goals::progress(&records)?.filter(|goal| goal.disposition == Disposition::Verified)
+    else {
+        return Ok(None);
+    };
+    let state = engine.store.inspect(session_id)?;
+    let (instructions, grants) = engine.check_resume(&state, request)?;
+    if instructions.is_some() || grants.is_some() {
+        return Err(invalid(
+            "verified local goal readback cannot change instructions or grants",
+        ));
+    }
+    check_binding(engine, &goal, &sha256_hex(verifier.identity().as_bytes()))?;
+    let done = |status, reason: String| {
+        // Preserve the normal no-run status event without synthesizing a
+        // SessionStarted or altering the historical verified disposition.
+        engine.sink.emit(&crate::events::Envelope {
+            seq: 1,
+            ts_ms: crate::events::now_ms(),
+            session_id: session_id.into(),
+            run_id: None,
+            check_id: None,
+            event: crate::events::Event::GoalStatus {
+                goal_id: goal.binding.goal_id.clone(),
+                disposition: goal.disposition,
+                reason: Some(reason.clone()),
+            },
+        });
+        Ok(Some(not_admitted(session_id, status, reason)))
+    };
+    if state.unterminated_tail || resuming_has_unknown_effect(&state) {
+        return done(
+            RunStatus::Uncertain,
+            "goal_unknown_effect: inspect and reconcile; no replay".into(),
+        );
+    }
+
+    let read_deadline = read_deadline.min(Instant::now() + super::Duration::from_secs(5));
+    let mut observed = GoalState::default();
+    let now = super::guarded(
+        verifier.check(&mut observed, Ok(None), cancel, false),
+        cancel,
+        read_deadline,
+    )
+    .await;
+    if let Some(stop) = pre_check(cancel, read_deadline) {
+        return done(stop_status(stop), stop_reason(stop));
+    }
+    match now {
+        Ok(GoalDecision::Finish) => done(RunStatus::Completed, "goal_verified".into()),
+        Ok(GoalDecision::Continue { .. }) => done(
+            RunStatus::Blocked,
+            "completed goal no longer verifies; start a new goal".into(),
+        ),
+        Ok(GoalDecision::Pause { reason }) => done(RunStatus::Blocked, reason),
+        Err(stop) => done(stop_status(stop), stop_reason(stop)),
+    }
 }
 
 pub(super) fn transition(
@@ -286,7 +373,11 @@ pub(super) fn check_retry(
             _ => None,
         })
         .unwrap_or_default();
-    if let Some(verifier) = &engine.goal {
+    if let Some(verifier) = engine
+        .goal
+        .as_ref()
+        .and_then(crate::goal::GoalVerifier::workboard)
+    {
         verifier.restore_review(&mut observation, records);
     }
     if !observation.has_review_receipt() {
@@ -444,7 +535,11 @@ pub(super) async fn preflight(
     if let Some(stop) = pre_check(cancel, deadline).filter(|_| !wait_for_review) {
         return Ok(Some(paused(stop_status(stop), stop_reason(stop))));
     }
-    if disposition == Disposition::Verified && !verifier.pin_verified_revision(verifier_state) {
+    if disposition == Disposition::Verified
+        && verifier
+            .workboard()
+            .is_some_and(|goal| !goal.pin_verified_revision(verifier_state))
+    {
         return Ok(Some(paused(
             RunStatus::Blocked,
             "goal_evidence_unavailable: the original verified Workboard revision is unavailable"
@@ -474,7 +569,12 @@ pub(super) async fn preflight(
 
     let writer = verifier.writer_host(&ctx.registry, &engine.policy, engine.mcp.as_deref());
     let writer_host = writer.as_ref().ok().and_then(|host| *host);
-    let unconfirmed_initial = !disposition.terminal() && initial_dispatch_unconfirmed(records);
+    // Workboard submissions require reconciliation if their initial delivery
+    // cannot be confirmed. A local file tool cannot run until its separately
+    // journaled attempt; the existing effect and budget fences still apply.
+    let unconfirmed_initial = verifier.workboard().is_some()
+        && !disposition.terminal()
+        && initial_dispatch_unconfirmed(records);
     let reattach = wait_for_review && !disposition.terminal() && !unconfirmed_initial;
     let missing_receipt = reattach && !verifier_state.has_review_receipt();
     let prior = worker_dispatch.as_ref().map(|_| verifier_state.clone());
@@ -610,17 +710,22 @@ pub(super) async fn preflight(
             );
             // Preflight runs before the first model request with an empty
             // per-run MCP selection, even when history includes a selection.
-            if let Some((tool, selector, approval)) = verifier.writer_tool().and_then(|tool| {
-                let selector = writer_host?.selector_for(tool)?;
-                let registered = ctx.registry.get(selector)?;
-                (ctx.registry.is_deferred(tool) && engine.policy.authorize_tool(selector).is_ok())
+            if let Some((tool, selector, approval)) = verifier
+                .workboard()
+                .and_then(crate::goal::WorkboardGoal::writer_tool)
+                .and_then(|tool| {
+                    let selector = writer_host?.selector_for(tool)?;
+                    let registered = ctx.registry.get(selector)?;
+                    (ctx.registry.is_deferred(tool)
+                        && engine.policy.authorize_tool(selector).is_ok())
                     .then(|| {
                         let approval = engine
                             .policy
                             .effective_approval(selector, registered.effect());
                         (tool, selector, approval)
                     })
-            }) {
+                })
+            {
                 match approval {
                     ApprovalMode::Allow => task.push_str(&format!(
                         "MCP selections reset on resume. To load the authorized Workboard tool, call {selector} with {} and use it when offered.\n",

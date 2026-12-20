@@ -1351,6 +1351,7 @@ impl Shared {
             .config
             .goal
             .as_ref()
+            .and_then(crate::goal::GoalConfig::workboard)
             .is_some_and(|goal| goal.wait_for_review)
     }
 

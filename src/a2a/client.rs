@@ -47,7 +47,7 @@ impl SendTool {
         let reviewer = config
             .goal
             .as_ref()
-            .and_then(|goal| goal.independent_reviewer.as_deref());
+            .and_then(crate::goal::GoalConfig::independent_reviewer);
         Self {
             review_mode: reviewer.is_some(),
             peers: config

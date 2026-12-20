@@ -1,5 +1,6 @@
-//! Goal mode verifies operator-selected Workboard state without granting tools.
+//! Goal mode verifies operator-selected evidence without granting tools.
 mod artifact;
+mod local;
 #[doc(hidden)]
 pub mod view;
 pub use artifact::{verify_local_artifacts, LocalArtifactVerification};
@@ -10,6 +11,7 @@ use crate::journal::{goals::Resource, Record};
 use crate::mcp::McpHost;
 use crate::policy::{ApprovalMode, Policy};
 use crate::tools::{Effect, ToolRegistry, Workspace};
+use local::{LocalArtifact, LocalArtifactConfig};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
@@ -35,6 +37,136 @@ pub enum GoalDecision {
     Finish,
     Continue { next_step: String },
     Pause { reason: String },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum GoalConfig {
+    Workboard(WorkboardGoalConfig),
+    LocalArtifact(LocalArtifactConfig),
+}
+
+pub(crate) fn local_goal_file_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "write_file" | "edit_file" | "list_dir" | "search_files"
+    )
+}
+
+impl GoalConfig {
+    pub fn workboard(&self) -> Option<&WorkboardGoalConfig> {
+        match self {
+            Self::Workboard(config) => Some(config),
+            Self::LocalArtifact(_) => None,
+        }
+    }
+
+    pub(crate) fn independent_reviewer(&self) -> Option<&str> {
+        self.workboard()?.independent_reviewer.as_deref()
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), HarnessError> {
+        match self {
+            Self::Workboard(config) => config.validate(),
+            Self::LocalArtifact(config) => config.validate(),
+        }
+    }
+
+    pub(crate) fn identity(&self) -> String {
+        match self {
+            Self::Workboard(config) => config.identity(),
+            Self::LocalArtifact(config) => config.identity(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum GoalVerifier {
+    Workboard(WorkboardGoal),
+    LocalArtifact(LocalArtifact),
+}
+
+impl GoalVerifier {
+    pub(crate) fn new(
+        config: GoalConfig,
+        workspace: Option<Arc<Workspace>>,
+        servers: &[McpServerConfig],
+        workspace_root: Option<&Path>,
+    ) -> Result<Self, HarnessError> {
+        Ok(match config {
+            GoalConfig::Workboard(config) => {
+                Self::Workboard(WorkboardGoal::new(config, servers, workspace_root)?)
+            }
+            GoalConfig::LocalArtifact(config) => Self::LocalArtifact(LocalArtifact::new(
+                config,
+                workspace.ok_or_else(|| {
+                    HarnessError::Config(
+                        "a local goal requires a configured file-tool workspace".into(),
+                    )
+                })?,
+            )),
+        })
+    }
+
+    pub(crate) fn identity(&self) -> String {
+        match self {
+            Self::Workboard(goal) => goal.identity(),
+            Self::LocalArtifact(goal) => goal.identity(),
+        }
+    }
+
+    pub(crate) fn workboard(&self) -> Option<&WorkboardGoal> {
+        match self {
+            Self::Workboard(goal) => Some(goal),
+            Self::LocalArtifact(_) => None,
+        }
+    }
+
+    pub(crate) fn waits_for_review(&self) -> bool {
+        self.workboard()
+            .is_some_and(WorkboardGoal::waits_for_review)
+    }
+
+    pub(crate) fn completion_reason(&self) -> &'static str {
+        match self {
+            Self::Workboard(goal) if goal.verifies_artifact() => {
+                "goal_verified_done: Workboard report independently approved and configured files match the approved manifest."
+            }
+            Self::Workboard(_) => {
+                "goal_verified_done: Workboard epic has an independently approved report. External effects remain unverified."
+            }
+            Self::LocalArtifact(_) => {
+                "goal_verified_done: local artifact matches the operator-pinned digest"
+            }
+        }
+    }
+
+    pub(crate) fn writer_host<'a>(
+        &self,
+        registry: &ToolRegistry,
+        policy: &Policy,
+        host: Option<&'a McpHost>,
+    ) -> Result<Option<&'a McpHost>, String> {
+        self.workboard()
+            .map_or(Ok(None), |goal| goal.writer_host(registry, policy, host))
+    }
+
+    pub(crate) async fn check(
+        &self,
+        state: &mut GoalState,
+        writer: Result<Option<&McpHost>, String>,
+        cancel: &CancellationToken,
+        corroborate_pending: bool,
+    ) -> GoalDecision {
+        match self {
+            Self::Workboard(goal) => goal.check(state, writer, cancel, corroborate_pending).await,
+            Self::LocalArtifact(goal) => {
+                let (decision, digest) = goal.check().await;
+                state.local_sha256 = digest;
+                decision
+            }
+        }
+    }
 }
 
 impl GoalDecision {
@@ -205,6 +337,8 @@ pub struct WorkboardGoal {
 pub struct GoalState {
     revisions: BTreeMap<String, (i64, IssueState)>,
     last_step: Option<(String, i64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_sha256: Option<String>,
     #[serde(skip)]
     foreground_submission: Option<(i64, String, Option<Review>)>,
     #[serde(skip)]

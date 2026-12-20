@@ -1,6 +1,6 @@
 use super::*;
 use crate::goal::view::Reason;
-use crate::goal::{GoalDecision, GoalState, WorkboardGoal, REVIEW_READ_INTERVAL};
+use crate::goal::{GoalDecision, GoalState, GoalVerifier, REVIEW_READ_INTERVAL};
 use crate::provider::ModelResponse;
 
 const INCONCLUSIVE_REPLY: &str =
@@ -48,7 +48,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn goal_boundary(
         &self,
-        goal: &WorkboardGoal,
+        goal: &GoalVerifier,
         goal_state: &mut GoalState,
         ctx: &mut Ctx<'_>,
         messages: &mut Vec<Message>,
@@ -91,8 +91,11 @@ impl Engine {
                 reason: INCONCLUSIVE_REPLY.into(),
             }
         } else {
-            if goal.awaiting_correction_receipt(goal_state) {
-                goal.observe_correction_receipt(goal_state, &self.store.records(&ctx.session_id)?);
+            if let Some(board) = goal
+                .workboard()
+                .filter(|board| board.awaiting_correction_receipt(goal_state))
+            {
+                board.observe_correction_receipt(goal_state, &self.store.records(&ctx.session_id)?);
             }
             let mut decision = match guarded(
                 goal.check(
@@ -182,11 +185,7 @@ impl Engine {
                 })?;
                 finish!(
                     RunStatus::Completed,
-                    Some(if goal.verifies_artifact() {
-                        "goal_verified_done: Workboard report independently approved and configured files match the approved manifest.".into()
-                    } else {
-                        "goal_verified_done: Workboard epic has an independently approved report. External effects remain unverified.".into()
-                    }),
+                    Some(goal.completion_reason().into()),
                     resp.content.clone()
                 );
             }
@@ -196,8 +195,12 @@ impl Engine {
                     decision: "pause".into(),
                     feedback: Some(reason.clone()),
                 })?;
-                let (owner, action) = goal.operator_context(&reason);
-                let reason = format!("{reason}. Configured worker: {owner}. Next action: {action}");
+                let reason = if let Some(board) = goal.workboard() {
+                    let (owner, action) = board.operator_context(&reason);
+                    format!("{reason}. Configured worker: {owner}. Next action: {action}")
+                } else {
+                    reason
+                };
                 finish!(RunStatus::Blocked, Some(reason), resp.content.clone());
             }
             GoalDecision::Continue { next_step } => {

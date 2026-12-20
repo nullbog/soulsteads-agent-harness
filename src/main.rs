@@ -234,7 +234,11 @@ enum Cmd {
     /// Run a task (new session, or resume with --session).
     Run {
         /// Task text, or `-` to read stdin.
-        task: String,
+        #[arg(required_unless_present = "resume_goal")]
+        task: Option<String>,
+        /// Resume an exact local artifact goal without a new task prompt.
+        #[arg(long, requires = "session", conflicts_with_all = ["task", "wait_for_review", "image", "approve_ask", "ask_tty", "ack", "allow_instruction_change", "allow_grants_change", "model", "workspace", "remote_skill_origin", "remote_skill_uri"])]
+        resume_goal: bool,
         #[arg(long)]
         session: Option<String>,
         /// Reattach to this goal's foreground review wait with an empty task.
@@ -1007,6 +1011,7 @@ async fn main() -> ExitCode {
         }
         Cmd::Run {
             task,
+            resume_goal,
             session,
             wait_for_review,
             recover_once,
@@ -1021,12 +1026,27 @@ async fn main() -> ExitCode {
             sel,
             format,
         } => {
+            let task = task.unwrap_or_default();
+            if resume_goal
+                && !matches!(
+                    loaded.config.goal,
+                    Some(soulsteads_harness::goal::GoalConfig::LocalArtifact(_))
+                )
+            {
+                return fail(
+                    &HarnessError::Config(
+                        "--resume-goal requires a configured local artifact goal".into(),
+                    ),
+                    jsonl,
+                );
+            }
             if wait_for_review
                 && (!task.is_empty()
                     || !loaded
                         .config
                         .goal
                         .as_ref()
+                        .and_then(soulsteads_harness::goal::GoalConfig::workboard)
                         .is_some_and(|goal| goal.wait_for_review))
             {
                 return fail(
@@ -1510,7 +1530,14 @@ async fn main() -> ExitCode {
                 }
                 let result = store
                     .with_single_link(true)
-                    .inspect_goal(&session, loaded.config.goal.as_ref())
+                    .inspect_goal(
+                        &session,
+                        loaded
+                            .config
+                            .goal
+                            .as_ref()
+                            .and_then(soulsteads_harness::goal::GoalConfig::workboard),
+                    )
                     .and_then(|snapshot| {
                         operator_goal::write(&loaded.config.agent.id, &session, &snapshot, format)
                     });
@@ -1568,7 +1595,7 @@ async fn main() -> ExitCode {
                         Record::GoalEvidence { observation } => Some((*ts, observation)),
                         _ => None,
                     });
-                let config = loaded.config.goal.as_ref().filter(|config| {
+                let config = loaded.config.goal.as_ref().and_then(soulsteads_harness::goal::GoalConfig::workboard).filter(|config| {
                     soulsteads_harness::instructions::sha256_hex(config.identity().as_bytes())
                         == goal.binding.verifier_sha256
                 });
@@ -2721,7 +2748,12 @@ async fn chat(
                             last_status.as_str(),
                             terminal_safe(reason, false)
                         );
-                        if let Some(goal) = &loaded.config.goal {
+                        if let Some(goal) = loaded
+                            .config
+                            .goal
+                            .as_ref()
+                            .and_then(soulsteads_harness::goal::GoalConfig::workboard)
+                        {
                             eprintln!("{}", goal.operator_context(reason).1);
                         }
                     }

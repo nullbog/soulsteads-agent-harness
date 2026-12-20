@@ -22,7 +22,7 @@ mod tasks;
 
 use crate::error::HarnessError;
 use crate::events::{now_ms, Envelope, Event, EventSink};
-use crate::goal::{GoalState, WorkboardGoal};
+use crate::goal::{GoalState, GoalVerifier};
 use crate::hooks::{self, BeforeStopHook, Entry, EvidenceRef, Verdict};
 use crate::instructions::sha256_hex;
 use crate::journal::{
@@ -281,7 +281,7 @@ pub struct Engine {
     /// Opt-in operator `before_stop` completion check (`[hooks.before_stop]`
     /// with `enabled = true`). `None` = the loop ends exactly as before hooks.
     pub before_stop: Option<BeforeStopHook>,
-    pub goal: Option<crate::goal::WorkboardGoal>,
+    pub goal: Option<crate::goal::GoalVerifier>,
     pub(crate) goal_reviewer: Option<goal_reviewer::Reviewer>,
 }
 
@@ -460,7 +460,7 @@ impl Ctx<'_> {
 
     fn emit_goal_view(
         &mut self,
-        goal: &WorkboardGoal,
+        goal: &GoalVerifier,
         reason: Option<crate::goal::view::Reason>,
         terminal: bool,
     ) {
@@ -469,6 +469,9 @@ impl Ctx<'_> {
             self.goal_progress.as_ref(),
             self.run_id.as_deref(),
         ) else {
+            return;
+        };
+        let Some(goal) = goal.workboard() else {
             return;
         };
         if let Some(snapshot) = view.snapshot(
@@ -1814,6 +1817,21 @@ impl Engine {
             acquired = self.store.lock(&session_id)?;
             &acquired
         };
+        // A terminal local goal uses a separate read-only gate before ordinary resume
+        // can open the journal writer or clamp to the historical work deadline.
+        if resumed
+            && review == ReviewRun::Ordinary
+            && waiting_goal.is_none()
+            && recovery.is_none()
+            && worker.is_none()
+        {
+            if let Some(result) =
+                durable_goal::verified_local_readback(self, &req, &session_id, &cancel, deadline)
+                    .await?
+            {
+                return Ok(result);
+            }
+        }
         if let Some(worker) = &worker {
             worker.gate.validate_scope(&self.store, &session_id)?;
             let _control = worker.gate.require_armed(worker)?;
@@ -2244,7 +2262,9 @@ impl Engine {
                     .as_ref()
                     .filter(|goal| !goal.disposition.terminal()),
             ) {
-                verifier.restore_review(&mut goal_state, &records);
+                if let Some(goal) = verifier.workboard() {
+                    goal.restore_review(&mut goal_state, &records);
+                }
             }
             let foreground_task_len = waiting_goal.as_ref().map(|_| req.task.len());
             let preflight = durable_goal::preflight(

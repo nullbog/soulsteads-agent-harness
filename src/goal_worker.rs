@@ -303,7 +303,10 @@ fn unpinned() -> HarnessError {
 pub fn check_policy(loaded: &Loaded, home: &Path) -> Result<WorkerPolicy, HarnessError> {
     let c = &loaded.config;
     let g = &c.grants;
-    if c.goal.is_none()
+    if c.goal
+        .as_ref()
+        .and_then(crate::goal::GoalConfig::workboard)
+        .is_none()
         || !c.mcp_servers.is_empty()
         || c.commands.is_some()
         || c.delegation.is_some()
