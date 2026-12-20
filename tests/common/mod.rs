@@ -70,13 +70,23 @@ pub fn sse(chunks: &[serde_json::Value]) -> String {
 }
 
 pub async fn start(steps: Vec<Step>) -> FakeServer {
+    start_with_reply_headers(steps.into_iter().map(|step| (step, "")).collect()).await
+}
+
+pub async fn start_with_reply_headers(steps: Vec<(Step, &'static str)>) -> FakeServer {
     start_inner(steps, None, false).await.0
 }
 
 /// Close the first response one byte before its advertised Content-Length.
 /// The full scripted body is delivered before the HTTP body read error.
 pub async fn start_with_truncated_first_response(steps: Vec<Step>) -> FakeServer {
-    start_inner(steps, None, true).await.0
+    start_inner(
+        steps.into_iter().map(|step| (step, "")).collect(),
+        None,
+        true,
+    )
+    .await
+    .0
 }
 
 /// Start the fake server with one scripted response held until the test releases it.
@@ -92,12 +102,17 @@ pub async fn start_with_response_gate(
 ) {
     let (received_tx, received_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let (server, _) = start_inner(steps, Some((gated_step, received_tx, release_rx)), false).await;
+    let (server, _) = start_inner(
+        steps.into_iter().map(|step| (step, "")).collect(),
+        Some((gated_step, received_tx, release_rx)),
+        false,
+    )
+    .await;
     (server, received_rx, release_tx)
 }
 
 async fn start_inner(
-    steps: Vec<Step>,
+    steps: Vec<(Step, &'static str)>,
     gate: Option<(
         usize,
         tokio::sync::oneshot::Sender<()>,
@@ -152,16 +167,19 @@ async fn start_inner(
                     }
                     buf.extend_from_slice(&tmp[..n]);
                 }
-                let (step, request_index) = {
+                let ((step, extra_headers), request_index) = {
                     // Observers use the request log as a cutpoint. Reserve the
                     // response and publish the request in the same order.
                     let mut log = reqs.lock().unwrap();
                     let request_index = log.len();
-                    let step = steps.lock().unwrap().pop_front().unwrap_or(Step {
-                        delay_ms: 0,
-                        status: 500,
-                        body: "no scripted step".into(),
-                    });
+                    let step = steps.lock().unwrap().pop_front().unwrap_or((
+                        Step {
+                            delay_ms: 0,
+                            status: 500,
+                            body: "no scripted step".into(),
+                        },
+                        "",
+                    ));
                     log.push(String::from_utf8_lossy(&buf[head_end..]).into_owned());
                     (step, request_index)
                 };
@@ -194,7 +212,7 @@ async fn start_inner(
                     "application/json"
                 };
                 let resp = format!(
-                    "HTTP/1.1 {} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{}",
                     step.status,
                     step.body.len() + usize::from(truncate_first && request_index == 0),
                     step.body
