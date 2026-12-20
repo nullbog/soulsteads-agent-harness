@@ -127,6 +127,7 @@ fn local_views_keep_exact_goal_and_safe_facts_across_fresh_reads() {
         run_id: RUN.into(),
         content: PRIVATE.into(),
         images: vec![],
+        a2a: None,
     });
     fixture.append(Record::GoalReserved {
         resource: Resource::ModelRequest,
@@ -294,6 +295,7 @@ fn incomplete_snapshots_keep_verification_after_an_interior_gap_or_torn_tail() {
                 run_id: RUN.into(),
                 content: "PRIVATE_OVERSIZED_MESSAGE".repeat(MAX_RECORD_BYTES / 25 + 1),
                 images: vec![],
+                a2a: None,
             });
         }
         fixture.append(Record::GoalEvidence {

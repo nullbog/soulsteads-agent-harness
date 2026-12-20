@@ -194,6 +194,8 @@ struct RunInputs {
     review: ReviewRun,
     recovery: Option<Arc<GoalRecovery>>,
     acp_cancellation: Option<AcpCancellation>,
+    /// Protocol history metadata, separate from provider input.
+    a2a_user_message: Option<crate::journal::A2aUserMessage>,
 }
 
 /// The exact journal boundary a supervising caller inspected after process loss.
@@ -1562,17 +1564,27 @@ impl Engine {
         &self,
         req: RunRequest,
         fresh_session: Option<String>,
+        metadata: crate::journal::A2aUserMessage,
         cancel: CancellationToken,
     ) -> Result<RunOutcome, HarnessError> {
+        if fresh_session.is_some() && req.session_id.is_some() {
+            return Err(HarnessError::SessionInvalid(
+                "run_new_session needs a request without a session id".into(),
+            ));
+        }
         let mut engine = self.clone();
         engine.policy.limits.auto_compact_bytes = 0;
-        if let Some(session_id) = fresh_session {
-            engine.run_new_session(session_id, req, cancel).await
-        } else {
-            engine
-                .run_owned(req, cancel, None, RunInputs::default())
-                .await
-        }
+        engine
+            .run_owned(
+                req,
+                cancel,
+                fresh_session,
+                RunInputs {
+                    a2a_user_message: Some(metadata),
+                    ..RunInputs::default()
+                },
+            )
+            .await
     }
 
     /// The foreground follower admits only these scoped local file tools.
@@ -1784,6 +1796,7 @@ impl Engine {
             acp_cancellation,
             waiting_goal,
             worker,
+            a2a_user_message,
         }: RunInputs,
     ) -> Result<RunOutcome, HarnessError> {
         if self.mcp_expected && self.mcp.is_none() {
@@ -2357,6 +2370,7 @@ impl Engine {
             run_id: run_id.clone(),
             content: req.task.clone(),
             images: images.clone(),
+            a2a: a2a_user_message,
         })?;
         if limits.local_run_control {
             ctx.journal.append(&Record::RunControlEnabled {

@@ -261,6 +261,7 @@ pub async fn evaluate(
                 run_id: id,
                 content,
                 images,
+                ..
             } if id == run_id => {
                 if task.is_some()
                     || finished
