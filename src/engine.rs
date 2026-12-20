@@ -126,6 +126,8 @@ struct RunInputs {
     skill: Option<String>,
     /// A preflight sharing this run's deadline has already started.
     deadline: Option<Instant>,
+    /// Foreground follow-through may resume only this exact waiting goal.
+    waiting_goal: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1045,6 +1047,7 @@ impl Engine {
                 images: vec![],
                 skill: Some(skill),
                 deadline: Some(deadline),
+                ..RunInputs::default()
             },
         )
         .await
@@ -1132,6 +1135,55 @@ impl Engine {
         engine
             .run_owned(req, cancel, None, RunInputs::default())
             .await
+    }
+
+    /// The foreground follower admits only these scoped local file tools.
+    pub const FOREGROUND_GOAL_TOOLS: &[&str] = &[
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "search_files",
+    ];
+
+    /// Recheck one exact waiting goal without compaction or approval overrides.
+    /// Its disposition and identity are checked under the session writer lock.
+    pub async fn follow_waiting_goal(
+        &self,
+        session: String,
+        goal_id: String,
+        task: Option<String>,
+        foreground_deadline: Instant,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        // Engine construction can add effective grants (e.g. skill tools)
+        // outside grants.tools. Refuse instead of changing the pinned grants
+        // or offering those tools during a foreground continuation.
+        if self
+            .policy
+            .granted_tools
+            .iter()
+            .any(|tool| !Self::FOREGROUND_GOAL_TOOLS.contains(&tool.as_str()))
+        {
+            return Err(HarnessError::Config(
+                "goal-follow requires only scoped local file tools in the effective tool policy"
+                    .into(),
+            ));
+        }
+        let mut engine = self.clone();
+        engine.policy.limits.auto_compact_bytes = 0;
+        engine.run_owned(
+            RunRequest {
+                task: task.unwrap_or_else(|| "The fresh Workboard check below confirmed that the original goal can make progress. Take the next authorized action from the original task for the verified issue below. Do not just restate the task. Keep the existing tool and approval limits.".into()),
+                session_id: Some(session),
+                ack_interrupted: vec![],
+                allow_instruction_change: false,
+                allow_grants_change: false,
+            },
+            cancel,
+            None,
+            RunInputs { waiting_goal: Some(goal_id), deadline: Some(foreground_deadline), ..RunInputs::default() },
+        ).await
     }
 
     /// Offline diagnostic of the same native retrieval tools. No repair,
@@ -1257,6 +1309,7 @@ impl Engine {
             images,
             skill,
             deadline,
+            waiting_goal,
         }: RunInputs,
     ) -> Result<RunOutcome, HarnessError> {
         if self.mcp_expected && self.mcp.is_none() {
@@ -1337,6 +1390,26 @@ impl Engine {
             return Err(HarnessError::SessionInvalid("interrupted owned child has no terminal result; inspect children; no automatic relaunch or allowance reset".into()));
         }
         let goal_progress = durable_goal::bind(self, &mut journal, &records, resumed)?;
+        if let Some(expected) = waiting_goal.as_deref() {
+            if !goal_progress.as_ref().is_some_and(|goal| {
+                goal.binding.goal_id == expected && goal.disposition == GoalDisposition::Waiting
+            }) {
+                return Err(HarnessError::SessionInvalid(
+                    "foreground goal identity or waiting disposition changed; no turn admitted"
+                        .into(),
+                ));
+            }
+            if !self.policy.granted_tools.iter().any(|name| {
+                self.registry.get(name).is_some_and(|tool| {
+                    self.policy.effective_approval(name, tool.effect()) == ApprovalMode::Allow
+                })
+            }) {
+                return Err(HarnessError::SessionInvalid(
+                    "foreground goal has no available allowed tool; no turn admitted".into(),
+                ));
+            }
+        }
+
         let mut goal_state = records
             .iter()
             .rev()
@@ -1564,17 +1637,42 @@ impl Engine {
         }
 
         if resumed {
-            if let Some(waiting) = durable_goal::preflight(
+            let foreground_task_len = waiting_goal.as_ref().map(|_| req.task.len());
+            let preflight = durable_goal::preflight(
                 self,
                 &mut ctx,
                 &state,
                 &mut goal_state,
                 &mut req.task,
-                &cancel,
-                deadline,
+                durable_goal::PreflightControl {
+                    cancel: &cancel,
+                    deadline,
+                    foreground_follow: foreground_task_len.is_some(),
+                },
             )
-            .await?
-            {
+            .await?;
+            let preflight = match (preflight, foreground_task_len) {
+                (None, Some(len)) => {
+                    // Frame the validated scope before the operator's pre-armed
+                    // instruction. This is still one admitted, budgeted request.
+                    let verified_scope = req.task.split_off(len);
+                    req.task = format!(
+                        "{}\n\n[Operator continuation within the verified scope]\n{}",
+                        verified_scope.trim(),
+                        req.task
+                    );
+                    // Until admission, a signal or deadline stops only the follow.
+                    pre_check(&cancel, deadline).map(|stop| {
+                        durable_goal::not_admitted(
+                            &session_id,
+                            stop_status(stop),
+                            stop_reason(stop),
+                        )
+                    })
+                }
+                (outcome, _) => outcome,
+            };
+            if let Some(waiting) = preflight {
                 if let Some(goal) = &ctx.goal_progress {
                     ctx.emit(Event::GoalStatus {
                         goal_id: goal.binding.goal_id.clone(),
@@ -1597,6 +1695,9 @@ impl Engine {
         ctx.journal.append(&Record::RunAdmitted {
             run_id: run_id.clone(),
         })?;
+        if waiting_goal.is_some() {
+            durable_goal::transition(&mut ctx, GoalDisposition::Runnable)?;
+        }
         ctx.journal.append(&Record::UserMessage {
             run_id: run_id.clone(),
             content: req.task.clone(),
