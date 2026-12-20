@@ -259,7 +259,8 @@ fn records(setup: &Setup<'_>, sid: &str) -> Vec<Value> {
 async fn handshake_and_workspace_guards_run_before_session_admission() {
     let dir = tempfile::tempdir().unwrap();
     let provider = start(vec![]).await;
-    let mut setup = Setup::new(dir.path(), &provider.url);
+    let root = dir.path().canonicalize().unwrap();
+    let mut setup = Setup::new(&root, &provider.url);
     setup.extra_toml = "[acp]\nclient_mcp_servers = \"allow\"\n";
     let service = Service::start(&setup, None).await;
     for (path, token, origin, status) in [
@@ -346,7 +347,8 @@ async fn handshake_and_workspace_guards_run_before_session_admission() {
 async fn websocket_reports_rejected_batches_and_keeps_message_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let provider = start(vec![]).await;
-    let setup = Setup::new(dir.path(), &provider.url);
+    let root = dir.path().canonicalize().unwrap();
+    let setup = Setup::new(&root, &provider.url);
     let service = Service::start(&setup, None).await;
     let mut peer = service.peer().await;
     peer.socket
@@ -435,7 +437,8 @@ async fn request_id_profile_refuses_before_dispatch_and_preserves_notifications(
         r#"{"path":"blocked.txt","content":"never"}"#,
     )]))])
     .await;
-    let mut setup = Setup::new(dir.path(), &provider.url);
+    let root = dir.path().canonicalize().unwrap();
+    let mut setup = Setup::new(&root, &provider.url);
     setup.grants_extra = "approval = { write_file = \"ask\" }";
     let service = Service::start(&setup, None).await;
     let mut peer = service.peer().await;
@@ -498,7 +501,8 @@ async fn reconnect_waits_for_cleanup_and_does_not_replay_requested_effects() {
         ok(text_body("success")),
     ])
     .await;
-    let mut setup = Setup::new(dir.path(), &provider.url);
+    let root = dir.path().canonicalize().unwrap();
+    let mut setup = Setup::new(&root, &provider.url);
     setup.grants_extra = "approval = { write_file = \"ask\" }";
     let service = Service::start(&setup, None).await;
     let mut first = service.peer().await;
@@ -602,7 +606,8 @@ async fn reconnect_waits_for_cleanup_and_does_not_replay_requested_effects() {
 async fn startup_refuses_live_secret_aliases_and_an_insecure_listener() {
     let dir = tempfile::tempdir().unwrap();
     let provider = start(vec![]).await;
-    let setup = Setup::new(dir.path(), &provider.url);
+    let root = dir.path().canonicalize().unwrap();
+    let setup = Setup::new(&root, &provider.url);
     let token = token_file(dir.path());
 
     let mut non_loopback = command(&setup, &token);
@@ -638,21 +643,24 @@ async fn startup_refuses_live_secret_aliases_and_an_insecure_listener() {
 async fn command_profiles_are_refused_before_native_wss_starts() {
     let dir = tempfile::tempdir().unwrap();
     let provider = start(vec![]).await;
-    let mut setup = Setup::new(dir.path(), &provider.url);
+    let root = dir.path().canonicalize().unwrap();
+    let mut setup = Setup::new(&root, &provider.url);
     let (_ca, tls_cert, tls_key) = certificates(dir.path());
     let token = token_file(dir.path());
     let commands = "[commands]\nsandbox = \"landlock\"\nallow = [[\"/usr/bin/true\"]]\n";
     let trusted = format!("{commands}\n[trusted_launch]\nuid = 200001\ngid = 200001\n");
     setup.tools = &["run_command"];
+    let trusted_diagnostic = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "[trusted_launch] supports CLI run and session inspection only"
+    } else {
+        "[trusted_launch] requires Linux x86_64"
+    };
     for (profile, diagnostic) in [
         (
             commands,
             "ACP WebSocket does not support foreground run_command grants",
         ),
-        (
-            &trusted,
-            "[trusted_launch] supports CLI run and session inspection only",
-        ),
+        (&trusted, trusted_diagnostic),
     ] {
         setup.extra_toml = profile;
         let mut command = command(&setup, &token);
@@ -680,8 +688,7 @@ async fn command_profiles_are_refused_before_native_wss_starts() {
         .await
         .unwrap();
     assert_eq!(stdio.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&stdio.stderr)
-        .contains("[trusted_launch] supports CLI run and session inspection only"));
+    assert!(String::from_utf8_lossy(&stdio.stderr).contains(trusted_diagnostic));
     assert!(provider.requests.lock().unwrap().is_empty());
 }
 
@@ -754,7 +761,18 @@ fn certificates(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         "-extfile",
         "ext",
     ]);
-    let key = dir.join("server.key");
+    // LibreSSL may emit an SEC1 key where OpenSSL emits PKCS#8. Use
+    // the same supported fixture encoding for both TLS implementations.
+    openssl(&[
+        "pkcs8",
+        "-topk8",
+        "-nocrypt",
+        "-in",
+        "server.key",
+        "-out",
+        "server.pk8.pem",
+    ]);
+    let key = dir.join("server.pk8.pem");
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     (dir.join("ca.pem"), dir.join("server.pem"), key)
 }
@@ -791,7 +809,8 @@ async fn official_acp_client_uses_wss_with_streaming_and_real_permission_decisio
             json!({"model":"fake-model","choices":[{"index":0,"delta":{"content":"complete"},"finish_reason":"stop"}]}),
         ])),
     ]).await;
-    let mut setup = Setup::new(dir.path(), &provider.url);
+    let root = dir.path().canonicalize().unwrap();
+    let mut setup = Setup::new(&root, &provider.url);
     setup.grants_extra = "approval = { write_file = \"ask\" }";
     setup.provider_extra = "stream = true";
     let service = Service::start(&setup, Some((&cert, &key))).await;
@@ -933,7 +952,8 @@ async fn disconnect_reaps_owned_mcp_group_while_listener_keeps_serving() {
         ok(calls_body(&[("start", "mcp__op__spawn_child", "{}")])),
     ])
     .await;
-    let mut setup = Setup::new(dir.path(), &provider.url);
+    let root = dir.path().canonicalize().unwrap();
+    let mut setup = Setup::new(&root, &provider.url);
     let mcp = format!(
         "[[mcp_servers]]\nname = \"op\"\ntransport = \"stdio\"\ncommand = \"{}\"\ndefault_approval = \"allow\"\n[mcp_servers.env]\nMCPT_DIR = \"{}\"\n",
         mcp_example_bin().display(), notes.display(),
