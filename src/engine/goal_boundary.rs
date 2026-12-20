@@ -129,7 +129,11 @@ impl Engine {
                                 feedback: Some(reason.clone()),
                             })?;
                         }
-                        durable_goal::transition(ctx, GoalDisposition::Waiting)?;
+                        durable_goal::transition(
+                            ctx,
+                            GoalDisposition::Waiting,
+                            Some(crate::journal::goals::Reason::IndependentReview),
+                        )?;
                     }
                     if new_wait || observation_changed {
                         ctx.emit_goal_view(goal, Some(Reason::GoalAwaitingReview), false);
@@ -221,7 +225,7 @@ impl Engine {
                         None
                     );
                 }
-                durable_goal::transition(ctx, GoalDisposition::Runnable)?;
+                durable_goal::transition(ctx, GoalDisposition::Runnable, None)?;
                 let content = format!("[Harness verified goal: not complete]\n{next_step}");
                 ctx.journal.append(&Record::GoalDecision {
                     run_id: run_id.into(),

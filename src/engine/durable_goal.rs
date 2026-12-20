@@ -9,7 +9,7 @@ use crate::events::Event;
 use crate::goal::{GoalDecision, GoalState, REVIEW_READ_INTERVAL};
 use crate::instructions::sha256_hex;
 use crate::journal::{
-    goals::{self, Binding, Disposition, Progress, Resource},
+    goals::{self, Binding, Disposition, Progress, Reason, Resource},
     Journal, Record, SessionState,
 };
 use crate::policy::ApprovalMode;
@@ -69,19 +69,24 @@ pub(super) fn bind(
     Ok(Some(Progress::new(binding)))
 }
 
-pub(super) fn transition(ctx: &mut Ctx<'_>, state: Disposition) -> Result<(), HarnessError> {
+pub(super) fn transition(
+    ctx: &mut Ctx<'_>,
+    state: Disposition,
+    reason: Option<Reason>,
+) -> Result<(), HarnessError> {
     if let Some(goal) = ctx.goal_progress.as_mut() {
-        if goal.disposition == state {
+        if goal.disposition == state && goal.reason == reason {
             return Ok(());
         }
         let revision = goal
             .revision
             .checked_add(1)
             .ok_or_else(|| invalid("goal revision exhausted"))?;
-        goal.transition(state, revision)?;
+        goal.transition(state, revision, reason)?;
         ctx.journal.append(&Record::GoalDisposition {
             disposition: state,
             revision,
+            reason,
         })?;
     }
     Ok(())
@@ -183,7 +188,7 @@ pub(super) fn block_unknown_effect(engine: &Engine, ctx: &mut Ctx<'_>) -> Result
             decision: "readback".into(),
             feedback: Some(UNKNOWN_EFFECT.into()),
         })?;
-        transition(ctx, Disposition::Blocked)?;
+        transition(ctx, Disposition::Blocked, Some(Reason::UnknownEffect))?;
     }
     Ok(())
 }
@@ -211,7 +216,7 @@ pub(super) fn note_transport_interruption(ctx: &mut Ctx<'_>) -> Result<(), Harne
                 decision: "readback".into(),
                 feedback: Some(ACP_DISCONNECTED.into()),
             })?;
-            transition(ctx, disposition)?;
+            transition(ctx, disposition, Some(Reason::ExecutionStopped))?;
         }
     }
     Ok(())
@@ -388,7 +393,10 @@ pub(super) async fn preflight(
     let no_recovery_budget = supervised_recovery
         && (current.requests_reserved >= current.binding.max_requests
             || current.tools_reserved >= current.binding.max_tools);
-    if disposition == Disposition::Cancelled || cancel.is_cancelled() {
+    if disposition == Disposition::Cancelled {
+        return Ok(Some(paused(RunStatus::Cancelled, "goal_cancelled".into())));
+    }
+    if cancel.is_cancelled() {
         let reason = if verifier.waits_for_review()
             && !disposition.terminal()
             && ctx
@@ -400,11 +408,11 @@ pub(super) async fn preflight(
             ACP_DISCONNECTED
         } else {
             if !foreground_follow && !disposition.terminal() {
-                transition(ctx, Disposition::Cancelled)?;
+                transition(ctx, Disposition::Cancelled, Some(Reason::Cancelled))?;
             }
             "goal_cancelled"
         };
-        let reason = if foreground_follow && disposition != Disposition::Cancelled {
+        let reason = if foreground_follow {
             stop_reason(super::Stop::Cancelled)
         } else {
             reason.into()
@@ -415,7 +423,7 @@ pub(super) async fn preflight(
         let result = paused(RunStatus::Uncertain, UNKNOWN_EFFECT.into());
         if !disposition.terminal() {
             block_unknown_effect(engine, ctx)?;
-            transition(ctx, Disposition::Blocked)?;
+            transition(ctx, Disposition::Blocked, Some(Reason::UnknownEffect))?;
         }
         return Ok(Some(result));
     }
@@ -444,7 +452,7 @@ pub(super) async fn preflight(
                 decision: "readback".into(),
                 feedback: Some(reason.clone()),
             })?;
-            transition(ctx, next)?;
+            transition(ctx, next, Some(Reason::classify(&reason)))?;
             return Ok(Some(paused(RunStatus::Blocked, reason)));
         }
         super::goal_reviewer::Gate::Stopped(stop) => Some(stop),
@@ -492,7 +500,7 @@ pub(super) async fn preflight(
                     decision: "readback".into(),
                     feedback: Some(reason.clone()),
                 })?;
-                transition(ctx, Disposition::Waiting)?;
+                transition(ctx, Disposition::Waiting, Some(Reason::classify(&reason)))?;
                 ctx.emit(Event::GoalStatus {
                     goal_id: goal_id.clone(),
                     disposition: Disposition::Waiting,
@@ -549,7 +557,7 @@ pub(super) async fn preflight(
     Ok(match decision {
         Ok(GoalDecision::Finish) => {
             if !disposition.terminal() {
-                transition(ctx, Disposition::Verified)?;
+                transition(ctx, Disposition::Verified, Some(Reason::Verified))?;
             }
             Some(status(RunStatus::Completed, "goal_verified".into()))
         }
@@ -564,7 +572,7 @@ pub(super) async fn preflight(
                 decision: "readback".into(),
                 feedback: Some(reason.into()),
             })?;
-            transition(ctx, Disposition::Blocked)?;
+            transition(ctx, Disposition::Blocked, Some(Reason::CumulativeLimit))?;
             Some(status(RunStatus::LimitExceeded, reason.into()))
         }
         Ok(GoalDecision::Continue { next_step }) => {
@@ -572,7 +580,7 @@ pub(super) async fn preflight(
             // the first model call. A repeated wake while still waiting never
             // reaches request admission.
             if !foreground_follow {
-                transition(ctx, Disposition::Runnable)?;
+                transition(ctx, Disposition::Runnable, None)?;
             }
             task.push_str(
                 "
@@ -626,6 +634,7 @@ pub(super) async fn preflight(
                     } else {
                         Disposition::Blocked
                     },
+                    Some(Reason::classify(&reason)),
                 )?;
             }
             Some(status(RunStatus::Blocked, reason))
@@ -644,7 +653,7 @@ pub(super) async fn preflight(
                     note_transport_interruption(ctx)?;
                     reason = ACP_DISCONNECTED.into();
                 } else {
-                    transition(ctx, Disposition::Cancelled)?;
+                    transition(ctx, Disposition::Cancelled, Some(Reason::Cancelled))?;
                 }
             } else if next_status == RunStatus::TimedOut
                 && wait_for_review
@@ -655,7 +664,7 @@ pub(super) async fn preflight(
                     decision: "readback".into(),
                     feedback: Some(reason.clone()),
                 })?;
-                transition(ctx, Disposition::Blocked)?;
+                transition(ctx, Disposition::Blocked, Some(Reason::ExecutionStopped))?;
             }
             Some(status(next_status, reason))
         }

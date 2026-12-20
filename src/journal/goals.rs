@@ -39,6 +39,44 @@ impl Disposition {
     }
 }
 
+/// A bounded operator-facing reason; never carries model text or tool data.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    IndependentReview,
+    NoActionableWork,
+    PermissionRequired,
+    ReadbackUnavailable,
+    UnknownEffect,
+    CumulativeLimit,
+    InconclusiveReply,
+    Cancelled,
+    Verified,
+    ExecutionStopped,
+}
+
+impl Reason {
+    pub(crate) fn classify(reason: &str) -> Self {
+        let code = reason.split_once(':').map_or(reason, |(code, _)| code);
+        match code {
+            "goal_awaiting_review" => Self::IndependentReview,
+            "goal_no_actionable_work" | "goal_no_progress" => Self::NoActionableWork,
+            "goal_permission_required" => Self::PermissionRequired,
+            "goal_evidence_unavailable" | "goal_evidence_stale" | "goal_wrong_identity" => {
+                Self::ReadbackUnavailable
+            }
+            "goal_unknown_effect" | "goal_uncertain" => Self::UnknownEffect,
+            "goal_limits" | "goal_request_budget" | "goal_tool_budget" | "goal_reviewer_limit" => {
+                Self::CumulativeLimit
+            }
+            "goal_inconclusive_reply" => Self::InconclusiveReply,
+            "goal_cancelled" => Self::Cancelled,
+            "goal_verified" | "goal_verified_done" => Self::Verified,
+            _ => Self::ExecutionStopped,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewerDispatch {
     pub run_id: String,
@@ -84,6 +122,7 @@ pub struct Progress {
     pub tools_reserved: u32,
     pub disposition: Disposition,
     pub revision: u64,
+    pub reason: Option<Reason>,
     pub reviewer: Option<ReviewerProgress>,
 }
 
@@ -95,6 +134,7 @@ impl Progress {
             tools_reserved: 0,
             disposition: Disposition::Runnable,
             revision: 0,
+            reason: None,
             reviewer: None,
         }
     }
@@ -216,6 +256,7 @@ impl Progress {
         &mut self,
         disposition: Disposition,
         revision: u64,
+        reason: Option<Reason>,
     ) -> Result<(), HarnessError> {
         if self.disposition.terminal() || self.revision.checked_add(1) != Some(revision) {
             return Err(invalid(
@@ -224,6 +265,7 @@ impl Progress {
         }
         self.disposition = disposition;
         self.revision = revision;
+        self.reason = reason;
         Ok(())
     }
 }
@@ -280,10 +322,11 @@ pub fn progress_iter<'a>(
             Record::GoalDisposition {
                 disposition,
                 revision,
+                reason,
             } => goal
                 .as_mut()
                 .ok_or_else(|| invalid("goal disposition precedes the binding"))?
-                .transition(*disposition, *revision)?,
+                .transition(*disposition, *revision, *reason)?,
             _ => {}
         }
     }
@@ -320,10 +363,12 @@ mod tests {
         let cancelled = Record::GoalDisposition {
             disposition: Disposition::Cancelled,
             revision: 1,
+            reason: None,
         };
         let runnable = Record::GoalDisposition {
             disposition: Disposition::Runnable,
             revision: 2,
+            reason: None,
         };
         let state = progress(&[bound(), reserved.clone()]).unwrap().unwrap();
         assert_eq!(state.requests_reserved, 1);
@@ -338,10 +383,12 @@ mod tests {
         let waiting = Record::GoalDisposition {
             disposition: Disposition::Waiting,
             revision: 1,
+            reason: None,
         };
         let readied = Record::GoalDisposition {
             disposition: Disposition::Runnable,
             revision: 2,
+            reason: None,
         };
         let tool = Record::GoalReserved {
             resource: Resource::ToolCall,
@@ -356,4 +403,59 @@ mod tests {
         assert_eq!(reopened.requests_reserved, 0);
         assert_eq!(reopened.next_reservation(Resource::ToolCall), Some(2));
     }
+}
+
+/// An explicit local operator cancellation for an inactive goal. Never
+/// repairs a torn journal or interrupts a live owner; use exact-run control
+/// for a live process. Unknown effects remain unknown after cancellation.
+pub fn cancel_inactive(
+    store: &super::SessionStore,
+    session: &str,
+    goal_id: &str,
+) -> Result<Progress, HarnessError> {
+    fn select(
+        store: &super::SessionStore,
+        session: &str,
+        goal_id: &str,
+    ) -> Result<Progress, HarnessError> {
+        let goal = progress(&store.records(session)?)?
+            .ok_or_else(|| invalid("session has no durable goal"))?;
+        if goal.binding.goal_id != goal_id {
+            return Err(invalid("goal does not belong to the selected session"));
+        }
+        Ok(goal)
+    }
+    // The qualified existing goal must be readable before creating/taking
+    // a lock. Recheck exact identity and disposition under that same lock.
+    if !crate::journal::is_harness_id(goal_id) {
+        return Err(invalid("goal ID must be a canonical UUIDv4"));
+    }
+    select(store, session, goal_id)?;
+    let lock = store.lock(session)?;
+    let state = store.inspect(session)?;
+    if state.torn_tail.is_some() || state.unterminated_tail {
+        return Err(invalid(
+            "goal journal has an incomplete tail; no cancellation recorded",
+        ));
+    }
+    let mut goal = select(store, session, goal_id)?;
+    if goal.disposition == Disposition::Cancelled {
+        return Ok(goal);
+    }
+    if goal.disposition == Disposition::Verified {
+        return Err(invalid("goal is already verified"));
+    }
+    let (mut journal, _) = store.open_for_run(session, &lock)?;
+    let revision = goal
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| invalid("goal revision exhausted"))?;
+    let reason = Some(Reason::Cancelled);
+    goal.transition(Disposition::Cancelled, revision, reason)?;
+    journal.append(&Record::GoalDisposition {
+        disposition: Disposition::Cancelled,
+        revision,
+        reason,
+    })?;
+    Ok(goal)
 }

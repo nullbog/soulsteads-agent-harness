@@ -140,6 +140,7 @@ fn local_views_keep_exact_goal_and_safe_facts_across_fresh_reads() {
     fixture.append(Record::GoalDisposition {
         disposition: Disposition::Waiting,
         revision: 1,
+        reason: None,
     });
     let before = fixture.journal_bytes();
     let waiting = fixture.view("html");
@@ -224,6 +225,7 @@ fn local_views_keep_exact_goal_and_safe_facts_across_fresh_reads() {
     fixture.append(Record::GoalDisposition {
         disposition: Disposition::Verified,
         revision: 2,
+        reason: None,
     });
     drop(lock);
     let after = fixture.journal_bytes();
@@ -301,6 +303,7 @@ fn incomplete_snapshots_keep_verification_after_an_interior_gap_or_torn_tail() {
         fixture.append(Record::GoalDisposition {
             disposition: Disposition::Verified,
             revision: 1,
+            reason: None,
         });
         let path = fixture.store.path(SESSION).unwrap();
         if oversized_interior {
@@ -394,6 +397,7 @@ fn an_owner_readback_replaces_the_wait_reason_without_a_new_run() {
         fixture.append(Record::GoalDisposition {
             disposition: Disposition::Waiting,
             revision: 1,
+            reason: None,
         });
         assert!(fixture.view("text").contains(
             "Execution eligibility: Deadline passed · this goal cannot start further work."
@@ -429,6 +433,7 @@ fn an_owner_readback_replaces_the_wait_reason_without_a_new_run() {
         fixture.append(Record::GoalDisposition {
             disposition,
             revision: 2,
+            reason: None,
         });
         let before = fixture.journal_bytes();
         let text = fixture.view("text");
@@ -489,6 +494,7 @@ fn disconnected_goal_inspection_preserves_same_session_recovery_without_writes()
         fixture.append(Record::GoalDisposition {
             disposition,
             revision: 1,
+            reason: None,
         });
         fixture.append(Record::RunFinished {
             run_id: RUN.into(),
@@ -513,6 +519,7 @@ fn disconnected_goal_inspection_preserves_same_session_recovery_without_writes()
         fixture.append(Record::GoalDisposition {
             disposition: Disposition::Cancelled,
             revision: 2,
+            reason: None,
         });
         let text = fixture.view("text");
         assert!(text.contains("Recorded reason: Harness cancellation was recorded."));

@@ -1254,6 +1254,50 @@ async fn killed_goal_resume(ambiguous: bool, foreground: bool) {
     assert!(!waiting.status.success());
     assert_eq!(model.requests.lock().unwrap().len(), 2);
 
+    let snapshot = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--home")
+        .arg(&home)
+        .args(["goal-status", &sid])
+        .output()
+        .await
+        .unwrap();
+    assert!(snapshot.status.success(), "{snapshot:?}");
+    let seen: Value = serde_json::from_slice(&snapshot.stdout).unwrap();
+    assert_eq!(seen["disposition_reason"], "independent_review");
+    assert_eq!(
+        seen["reason"],
+        "run interrupted before completion; no tool attempt with unknown effect recorded"
+    );
+    assert_eq!(seen["disposition"], "waiting");
+    assert_eq!(seen.get("owner_live"), Some(&Value::Null));
+    assert!(seen["last_readback_at_ms"].is_number());
+    assert!(seen["recorded_open_run_id"].is_null());
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    assert!(!String::from_utf8_lossy(&snapshot.stdout).contains("wbv_fixture_viewer"));
+
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut watch = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--home")
+        .arg(&home)
+        .args(["goal-status", &sid, "--watch-secs", "5"])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(watch.stdout.take().unwrap()).lines();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let waiting: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(waiting["disposition_reason"], "independent_review");
+    assert_eq!(waiting.get("owner_live"), Some(&Value::Null));
+
     let done = invoke()
         .args(["--session", &sid, "Check review again"])
         .output()
@@ -1293,6 +1337,21 @@ async fn killed_goal_resume(ambiguous: bool, foreground: bool) {
         String::from_utf8_lossy(&fork.stdout).contains("durable goal sessions cannot be forked"),
         "{fork:?}"
     );
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if value["disposition"] == "verified" {
+                return value;
+            }
+        }
+        panic!("watch ended without a verified goal");
+    })
+    .await
+    .unwrap();
+    assert_eq!(terminal["disposition_reason"], "verified");
+    assert_eq!(terminal["reason"], "goal_verified");
+    assert!(watch.wait().await.unwrap().success());
+    assert!(lines.next_line().await.unwrap().is_none());
     assert_eq!(model.requests.lock().unwrap().len(), 2);
     let store = soulsteads_harness::journal::SessionStore::new(&home, "tester");
     let records = store.records(&sid).unwrap();
@@ -1425,6 +1484,32 @@ async fn wait_for_review_poll(
     .map_err(|_| "owner never reached the held review poll".to_owned())?
 }
 
+async fn wait_for_original_owner_session(
+    owner: &mut Child,
+    trace: &std::path::Path,
+) -> Result<String, String> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::select! {
+            status = owner.wait() => Err(format!("owner exited before announcing its session: {status:?}")),
+            session = async {
+                loop {
+                    let events = std::fs::read_to_string(trace).map_err(|error| error.to_string())?;
+                    for line in events.split_inclusive('\n').filter(|line| line.ends_with('\n')) {
+                        let event: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
+                        if event["type"] == "session_started" {
+                            return event["session_id"].as_str().map(str::to_owned)
+                                .ok_or_else(|| "original owner announced no session ID".to_owned());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => session,
+        }
+    })
+    .await
+    .map_err(|_| "owner did not announce its session before the startup deadline".to_owned())?
+}
+
 async fn original_review_owner(
     command: &mut Command,
     setup: &Setup<'_>,
@@ -1435,15 +1520,15 @@ async fn original_review_owner(
         .stdout(std::fs::File::create(&trace).unwrap())
         .spawn()
         .unwrap();
+    // Bound startup and the held viewer poll separately. The latter must
+    // observe a real poll after the owner announces its original session.
+    let started = wait_for_original_owner_session(&mut owner, &trace).await;
+    let session = started.unwrap_or_else(|error| {
+        panic!("{error}\n{}", std::fs::read_to_string(&trace).unwrap());
+    });
     let ready = wait_for_review_poll(&mut owner, reached).await;
     let events = std::fs::read_to_string(&trace).unwrap();
     assert!(ready.is_ok(), "{ready:?}\n{events}");
-    let session = events
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .find(|event| event["type"] == "session_started")
-        .and_then(|event| event["session_id"].as_str().map(str::to_owned))
-        .expect("original owner announced its session");
     // The next viewer poll can begin only after the waiting transition is
     // durable. Read the exact record once while the fixture holds that poll.
     let journal = std::fs::read_to_string(setup.session_path(&session)).unwrap();
@@ -2746,4 +2831,98 @@ async fn durable_goals_do_not_admit_a_separate_compaction_request() {
     );
     assert_eq!(model.requests.lock().unwrap().len(), 5);
     assert_eq!(std::fs::read(journal).unwrap(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_owner_can_cancel_only_the_exact_inactive_goal() {
+    let workboard = board(vec![current(epic("in_review", 2))]).await;
+    let model = start(vec![ok(text_body("Ready for review"))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let goal_config = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"GOAL_TEST_KEY\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\n",
+        workboard.url
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &goal_config;
+    let file = setup.config_path();
+    let home = setup.home();
+    let invoke = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
+        cmd.env("GOAL_TEST_KEY", "wbv_fixture_viewer")
+            .arg("--config")
+            .arg(&file)
+            .arg("--home")
+            .arg(&home);
+        cmd
+    };
+    let initial = invoke()
+        .args(["run", "Check the work"])
+        .output()
+        .await
+        .unwrap();
+    let lines: Vec<Value> = String::from_utf8(initial.stdout)
+        .unwrap()
+        .lines()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect();
+    let sid = lines
+        .iter()
+        .find_map(|event| event["session_id"].as_str())
+        .unwrap();
+    let status = invoke().args(["goal-status", sid]).output().await.unwrap();
+    assert!(status.status.success(), "{status:?}");
+    let state: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(state["disposition"], "waiting");
+    let id = state["goal_id"].as_str().unwrap();
+    let wrong = uuid::Uuid::new_v4().to_string();
+    let refused = invoke()
+        .args(["cancel-goal", sid, &wrong])
+        .output()
+        .await
+        .unwrap();
+    assert!(!refused.status.success());
+    let first = invoke()
+        .args(["cancel-goal", sid, id])
+        .output()
+        .await
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let again = invoke()
+        .args(["cancel-goal", sid, id])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(again.stdout, first.stdout);
+    let path = setup.session_path(sid);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let mut removed = 0;
+    let mut legacy = String::new();
+    for line in saved.lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        if row["kind"] == "goal_disposition" && row["disposition"] == "cancelled" {
+            assert!(row.as_object_mut().unwrap().remove("reason").is_some());
+            removed += 1;
+            legacy.push_str(&row.to_string());
+        } else {
+            legacy.push_str(line);
+        }
+        legacy.push('\n');
+    }
+    assert_eq!(removed, 1);
+
+    // Earlier journals persisted the terminal disposition without its reason.
+    // Resuming either row reports cancellation without inventing a transition.
+    for before in [saved, legacy] {
+        std::fs::write(&path, &before).unwrap();
+        let resume = invoke()
+            .args(["run", "--session", sid, "Do not run again"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(resume.status.code(), Some(4), "{resume:?}");
+        assert!(String::from_utf8_lossy(&resume.stdout).contains("goal_cancelled"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(workboard.seen.lock().unwrap().requests, ["DEMO-1"]);
 }

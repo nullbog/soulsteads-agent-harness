@@ -90,6 +90,7 @@ impl SessionStore {
                 Record::GoalDisposition {
                     disposition,
                     revision,
+                    ..
                 } => {
                     reason = compatible_reason(*disposition, reason);
                     Some((
