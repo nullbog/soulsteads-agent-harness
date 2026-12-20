@@ -465,9 +465,14 @@ completed tool rounds. Resume conservatively counts granted schemas; active
 rounds count only schemas that would be offered on the next request. A2A
 opts in between completed tool rounds only, after durable run admission.
 The legacy byte-only trigger still does not apply to A2A. Durable goals
-exclude separate semantic checkpoints. Delegated sessions retain their
-existing no-automatic-checkpoint rule while compaction is outside the shared
-delegation ledger.
+exclude separate semantic checkpoints. An owned delegated child with an exact
+model-window opt-in can checkpoint after a complete tool round. The checkpoint
+uses one request from the parent's shared allowance, the existing shared
+provider slot and the remaining deadline. Harness records provider-reported
+usage in the parent ledger before releasing the slot. Unknown usage blocks
+further admission when a token ceiling is configured. The child checkpoint
+stays in child history. The existing no-checkpoint rule still applies to
+delegating parents, byte-only delegation and pre-resume delegation.
 
 ### Opt-in Responses encrypted tool continuation
 
