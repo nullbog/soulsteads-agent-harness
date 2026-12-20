@@ -30,6 +30,7 @@ pub mod private;
 #[cfg(target_os = "linux")]
 pub mod process_lifetime;
 pub mod provider;
+pub mod reasoning;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 #[cfg(not(target_os = "linux"))]
@@ -151,6 +152,7 @@ pub async fn connect_supervised_workboard(
     loaded: &config::Loaded,
     workspace: Option<&Path>,
     executable: &std::fs::File,
+    database_identity: (u64, u64),
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<mcp::McpHost, HarnessError> {
     use std::os::fd::AsRawFd;
@@ -160,7 +162,12 @@ pub async fn connect_supervised_workboard(
         // native binary even if an installer replaces the path during startup.
         cfg.command = Some(format!("/proc/self/fd/{}", executable.as_raw_fd()));
     }
-    mcp::McpHost::connect_owned_stdio(&cfgs, &loaded.config.limits, cancel).await
+    let host = mcp::McpHost::connect_owned_stdio(&cfgs, &loaded.config.limits, cancel).await?;
+    if let Err(error) = host.require_owned_stdio_database(database_identity) {
+        host.shutdown().await;
+        return Err(error);
+    }
+    Ok(host)
 }
 
 /// Resolve a client-supplied directory to a workspace the operator's config

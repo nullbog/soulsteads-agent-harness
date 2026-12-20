@@ -468,3 +468,54 @@ fn an_owner_readback_replaces_the_wait_reason_without_a_new_run() {
         assert_eq!(before, fixture.journal_bytes());
     }
 }
+
+#[test]
+fn disconnected_goal_inspection_preserves_same_session_recovery_without_writes() {
+    for disposition in [Disposition::Waiting, Disposition::Blocked] {
+        let mut fixture = Fixture::new(soulsteads_harness::events::now_ms() as u64 + 300_000);
+        fixture.append(Record::RunStarted {
+            run_id: RUN.into(),
+            system_sha256: "b".repeat(64),
+        });
+        fixture.append(Record::GoalReserved {
+            resource: Resource::ModelRequest,
+            ordinal: 1,
+        });
+        fixture.append(Record::GoalDecision {
+            run_id: RUN.into(),
+            decision: "readback".into(),
+            feedback: Some("acp_transport_disconnected".into()),
+        });
+        fixture.append(Record::GoalDisposition {
+            disposition,
+            revision: 1,
+        });
+        fixture.append(Record::RunFinished {
+            run_id: RUN.into(),
+            status: "cancelled".into(),
+            reason: Some("acp_transport_disconnected".into()),
+            provider_failure: None,
+            context_limit: None,
+        });
+
+        let before = fixture.journal_bytes();
+        let reason = "The ACP connection ended before the Workboard goal finished.";
+        let action = "Check Workboard for uncertain effects, reconnect to this ACP session, and send /retry to recover the recorded submission.";
+        for format in ["text", "html"] {
+            let view = fixture.view(format);
+            assert!(view.contains(reason), "{format}: {view}");
+            assert!(view.contains(action), "{format}: {view}");
+        }
+        let json: Value = serde_json::from_str(&fixture.view("json")).unwrap();
+        assert_eq!(json["reason"], "acp_transport_disconnected");
+        assert_eq!(json["next_action"], action);
+        assert_eq!(before, fixture.journal_bytes());
+        fixture.append(Record::GoalDisposition {
+            disposition: Disposition::Cancelled,
+            revision: 2,
+        });
+        let text = fixture.view("text");
+        assert!(text.contains("Recorded reason: Harness cancellation was recorded."));
+        assert!(!text.contains(action));
+    }
+}

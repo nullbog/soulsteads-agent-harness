@@ -27,6 +27,9 @@ const EPIC_REVIEW_PENDING: &str =
     "goal_awaiting_review: selected Workboard epic needs independent review or closure";
 
 /// The engine can complete, continue with a concrete instruction, or pause.
+pub(crate) const ACP_RECOVERY_ACTION: &str =
+    "Check Workboard for uncertain effects, reconnect to this ACP session, and send /retry to recover the recorded submission.";
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum GoalDecision {
     Finish,
@@ -143,6 +146,7 @@ impl WorkboardGoalConfig {
             "goal_canceled" | "goal_cancelled" | "cancelled" => {
                 "Review the cancellation and current Workboard state before starting a new run."
             }
+            "acp_transport_disconnected" => ACP_RECOVERY_ACTION,
             "goal_unknown_effect" => {
                 "Inspect and reconcile the original Workboard effect before requesting further work."
             }
@@ -383,7 +387,10 @@ impl WorkboardGoal {
                 if matches!(observation.revisions.get(&self.config.epic), Some((_, IssueState::InReview))))
         });
         let rejection = state.last_step.as_ref().and_then(|(key, revision)| {
-            if !self.verifies_artifact() || key != &self.config.epic {
+            // Recovered report-only goals also need the pre-correction
+            // submission anchor. A later Workboard receipt alone is not proof
+            // that a different submission completed this correction.
+            if key != &self.config.epic {
                 return None;
             }
             records.iter().position(|record| {
@@ -923,7 +930,9 @@ impl WorkboardGoal {
                 if id != &submission.id
                     && (!correction_sent
                         || (state.corrected_submission.as_ref() != Some(submission)
-                            && (issue.state != IssueState::InReview || self.verifies_artifact())))
+                            && (state.restored_rejection.is_some()
+                                || issue.state != IssueState::InReview
+                                || self.verifies_artifact())))
                 {
                     return Err(
                         "goal_review_authority_lost: the exact waiting submission changed without an authorized correction",
@@ -1389,5 +1398,91 @@ mod tests {
             ..exact
         };
         assert_ne!(state.corrected_submission.as_ref(), Some(&unrelated));
+    }
+
+    #[test]
+    fn report_only_recovery_pins_prior_submission_until_both_correction_receipts() {
+        let mut verifier = test_verifier();
+        verifier.writer_tool = Some("mcp__board__workboard_execute".into());
+        let observed = GoalState {
+            revisions: BTreeMap::from([("DEMO-1".into(), (5, IssueState::InReview))]),
+            last_step: Some(("DEMO-1".into(), 5)),
+            ..GoalState::default()
+        };
+        let attempt = |id: &str, op: &str, revision: i64| Record::ToolAttempt {
+            run_id: "run".into(),
+            attempt_id: id.into(),
+            call_id: id.into(),
+            name: "mcp__board__workboard_execute".into(),
+            arguments: json!({
+                "op": op, "key": "DEMO-1", "expected_revision": revision, "state": "in_progress"
+            })
+            .to_string(),
+            effect: "write".into(),
+            check_id: None,
+        };
+        let receipt = |id: &str, current: &str, revision: i64, submission: serde_json::Value| {
+            Record::ToolResult {
+                run_id: "run".into(),
+                attempt_id: id.into(),
+                call_id: id.into(),
+                status: "ok".into(),
+                content: format!(
+                    "Workboard\n[structuredContent] {}",
+                    json!({"result":{"key":"DEMO-1","project":"DEMO","kind":"epic",
+                        "state":current,"assignee":"worker","revision":revision,"created_at":42,
+                        "submission":submission}})
+                ),
+                truncated: false,
+                check_id: None,
+            }
+        };
+        let mut records = vec![
+            attempt("first", "issue_submit", 3),
+            receipt(
+                "first",
+                "in_review",
+                4,
+                json!({"id":"first","actor":"worker"}),
+            ),
+            Record::GoalEvidence {
+                observation: observed.clone(),
+            },
+            Record::GoalReserved {
+                resource: Resource::ModelRequest,
+                ordinal: 1,
+            },
+            // An attributed submission can be real without being the exact
+            // journaled continuation of the review being recovered.
+            attempt("later", "issue_submit", 6),
+            receipt(
+                "later",
+                "in_review",
+                7,
+                json!({"id":"later","actor":"worker"}),
+            ),
+        ];
+        let mut state = observed.clone();
+        verifier.restore_review(&mut state, &records);
+        assert_eq!(state.restored_rejection, Some(5));
+        assert_eq!(state.foreground_submission.as_ref().unwrap().1, "first");
+        assert!(state.corrected_submission.is_none());
+
+        records.truncate(4);
+        records.extend([
+            attempt("reopen", "issue_transition", 5),
+            receipt("reopen", "in_progress", 6, serde_json::Value::Null),
+            attempt("corrected", "issue_submit", 6),
+            receipt(
+                "corrected",
+                "in_review",
+                7,
+                json!({"id":"corrected","actor":"worker"}),
+            ),
+        ]);
+        let mut state = observed;
+        verifier.restore_review(&mut state, &records);
+        assert_eq!(state.foreground_submission.as_ref().unwrap().1, "first");
+        assert_eq!(state.corrected_submission.as_ref().unwrap().id, "corrected");
     }
 }

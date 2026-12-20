@@ -335,6 +335,15 @@ impl SessionStore {
                     "Operator",
                     "Check current effects and recover through the owning client before retrying.",
                 ),
+                Disposition::Waiting | Disposition::Blocked
+                    if reason.is_some_and(|(code, _)| code == "acp_transport_disconnected") =>
+                {
+                    (
+                        "Same-session recovery is required before further work.",
+                        "Operator",
+                        crate::goal::ACP_RECOVERY_ACTION,
+                    )
+                }
                 Disposition::Waiting
                     if reason.is_some_and(|(code, _)| code == "goal_awaiting_review") =>
                 {
@@ -410,6 +419,9 @@ fn compatible_reason(disposition: Disposition, reason: Option<Reason>) -> Option
         Disposition::Cancelled => recorded_reason("goal_cancelled"),
         Disposition::Runnable => None,
         Disposition::Waiting | Disposition::Blocked => reason.filter(|(code, _)| {
+            if *code == "acp_transport_disconnected" {
+                return true;
+            }
             let waiting = matches!(*code, "goal_awaiting_review" | "goal_no_actionable_work");
             !matches!(*code, "goal_verified" | "goal_cancelled")
                 && waiting == (disposition == Disposition::Waiting)
@@ -443,6 +455,12 @@ fn run_status(raw: &str) -> &'static str {
 // Only protocol-owned codes enter the view. Decision feedback and run reasons
 // can also carry model output, workspace paths, or reviewer notes.
 fn recorded_reason(raw: &str) -> Option<Reason> {
+    if raw == "acp_transport_disconnected" {
+        return Some((
+            "acp_transport_disconnected",
+            "The ACP connection ended before the Workboard goal finished.",
+        ));
+    }
     Some(match raw.split(':').next()? {
         "goal_awaiting_review" => (
             "goal_awaiting_review",

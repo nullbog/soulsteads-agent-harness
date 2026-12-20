@@ -159,6 +159,23 @@ impl ProcGroup {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn stdio_process_has_file(pid: u32, expected: (u64, u64)) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    // Inspect only metadata of the direct owned child, never read a file via
+    // its descriptors. One native Workboard process needs very few FDs.
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))?.take(256) {
+        let entry = entry?;
+        match std::fs::metadata(entry.path()) {
+            Ok(md) if md.is_file() && (md.dev(), md.ino()) == expected => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 impl Drop for ProcGroup {
     fn drop(&mut self) {
         self.kill();
@@ -344,6 +361,34 @@ impl McpHost {
             ));
         }
         Self::connect_with_lifetime(configs, limits, cancel, true).await
+    }
+
+    /// Workboard opens one SQLite Store before serving its stdio handshake
+    /// and retains it for the connection. Confirm that the actual owned
+    /// server holds the pinned database, not merely a matching pathname.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_owned_stdio_database(
+        &self,
+        expected: (u64, u64),
+    ) -> Result<(), HarnessError> {
+        let [server] = self.servers.as_slice() else {
+            return Err(HarnessError::Config(
+                "supervised Workboard requires one owned connector".into(),
+            ));
+        };
+        let group = server
+            .group
+            .as_ref()
+            .filter(|group| group.armed.load(Ordering::SeqCst));
+        let matched = group.is_some_and(|group| {
+            stdio_process_has_file(group.pgid as u32, expected).unwrap_or(false)
+        });
+        if !matched {
+            return Err(HarnessError::Config(
+                "the supervised Workboard connector did not hold the pinned database".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn connect_with_lifetime(
@@ -2483,4 +2528,42 @@ where
     .await;
     let _ = service.close_with_timeout(Duration::from_secs(2)).await;
     result
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod owned_workboard_database_tests {
+    use super::stdio_process_has_file;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn database_check_observes_the_owned_process_descriptor_not_the_path() {
+        let files = tempfile::tempdir().unwrap();
+        let path = files.path().join("board.sqlite");
+        let original = files.path().join("original.sqlite");
+        std::fs::write(&path, b"disposable original").unwrap();
+        let md = std::fs::metadata(&path).unwrap();
+        let pinned = (md.dev(), md.ino());
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", r#"exec 7<"$1"; printf r; read -r _"#, "fixture"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"r");
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::write(&path, b"disposable replacement").unwrap();
+        let new = std::fs::metadata(&path).unwrap();
+        let pid = child.id();
+        let old_match = stdio_process_has_file(pid, pinned);
+        let replaced_match = stdio_process_has_file(pid, (new.dev(), new.ino()));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(old_match.unwrap());
+        assert!(!replaced_match.unwrap());
+    }
 }

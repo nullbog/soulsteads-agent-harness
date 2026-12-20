@@ -30,7 +30,7 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -415,6 +415,7 @@ async fn serve_socket(socket: WebSocket, listener: Arc<Listener>, id: Uuid) {
     let wire = Arc::new(Wire {
         cancel: listener.stop.child_token(),
         updates: Mutex::new(QueuedUpdates::default()),
+        capacity: Notify::new(),
         turns: Mutex::new(ActiveTurns::default()),
     });
     let attachment = RemoteAttachment {
@@ -624,6 +625,7 @@ impl Requests {
 pub(super) struct Wire {
     pub(super) cancel: CancellationToken,
     updates: Mutex<QueuedUpdates>,
+    capacity: Notify,
     turns: Mutex<ActiveTurns>,
 }
 
@@ -732,6 +734,64 @@ impl Wire {
         Ok(())
     }
 
+    /// Session history may legitimately exceed the outgoing window. The load
+    /// task waits for capacity without blocking SDK request/response traffic.
+    pub(super) async fn notify_replay<N: agent_client_protocol::JsonRpcNotification>(
+        &self,
+        cx: &Conn,
+        notification: N,
+    ) -> Result<(), agent_client_protocol::Error> {
+        use agent_client_protocol::Error;
+        let notification = notification.to_untyped_message()?;
+        let bytes = serde_json::to_vec(&notification.params)
+            .map_err(|_| {
+                super::rpc(
+                    Error::internal_error(),
+                    "could not encode ACP replay notification",
+                    Value::Null,
+                )
+            })?
+            .len()
+            + 128;
+        if bytes > MAX_FRAME_BYTES || bytes > MAX_QUEUED_UPDATE_BYTES {
+            return Err(super::rpc(
+                Error::internal_error(),
+                "ACP history contains an update too large to replay",
+                Value::Null,
+            ));
+        }
+        let closed = || {
+            super::rpc(
+                Error::internal_error(),
+                "ACP WebSocket connection is closing",
+                Value::Null,
+            )
+        };
+        loop {
+            let changed = self.capacity.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut queue = self.updates.lock().unwrap();
+                if self.cancel.is_cancelled() {
+                    return Err(closed());
+                }
+                if queue.sizes.len() < MAX_QUEUED_UPDATES
+                    && queue.bytes + bytes <= MAX_QUEUED_UPDATE_BYTES
+                {
+                    cx.send_notification(notification)?;
+                    queue.sizes.push_back(bytes);
+                    queue.bytes += bytes;
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                _ = self.cancel.cancelled() => return Err(closed()),
+                _ = &mut changed => {}
+            }
+        }
+    }
+
     fn sent(&self, value: &Value) {
         if value.get("method").and_then(Value::as_str) == Some("session/request_permission") {
             if let (Some(id), Some(session)) = (
@@ -756,6 +816,8 @@ impl Wire {
         let mut queue = self.updates.lock().unwrap();
         if let Some(bytes) = queue.sizes.pop_front() {
             queue.bytes -= bytes;
+            drop(queue);
+            self.capacity.notify_waiters();
         }
     }
 }

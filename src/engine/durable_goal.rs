@@ -288,6 +288,7 @@ pub(super) fn check_supervised_wait(
     engine: &Engine,
     state: &SessionState,
     records: &[Record],
+    journal_sha256: String,
 ) -> Result<(GoalRecoveryPoint, u64), HarnessError> {
     if !engine
         .goal
@@ -332,9 +333,23 @@ pub(super) fn check_supervised_wait(
             goal_id: progress.binding.goal_id,
             run_id: run_id.clone(),
             records: state.records,
+            journal_sha256,
         },
         deadline_ms,
     ))
+}
+
+pub(super) fn not_admitted(session_id: &str, status: RunStatus, reason: String) -> RunOutcome {
+    RunOutcome {
+        session_id: session_id.to_owned(),
+        run_id: String::new(),
+        status,
+        reason: Some(reason),
+        final_text: None,
+        turns: 0,
+        tool_calls: 0,
+        error: None,
+    }
 }
 
 /// An explicit resume checks authority before admitting any further inference.
@@ -351,6 +366,7 @@ pub(super) async fn preflight(
     deadline: Instant,
     wait_for_review: bool,
     supervised_recovery: bool,
+    foreground_follow: bool,
 ) -> Result<Option<RunOutcome>, HarnessError> {
     let (Some(current), Some(verifier)) = (ctx.goal_progress.as_ref(), engine.goal.as_ref()) else {
         return Ok(None);
@@ -383,12 +399,17 @@ pub(super) async fn preflight(
             note_transport_interruption(ctx)?;
             ACP_DISCONNECTED
         } else {
-            if disposition != Disposition::Verified {
+            if !foreground_follow && !disposition.terminal() {
                 transition(ctx, Disposition::Cancelled)?;
             }
             "goal_cancelled"
         };
-        return Ok(Some(paused(RunStatus::Cancelled, reason.into())));
+        let reason = if foreground_follow && disposition != Disposition::Cancelled {
+            stop_reason(super::Stop::Cancelled)
+        } else {
+            reason.into()
+        };
+        return Ok(Some(paused(RunStatus::Cancelled, reason)));
     }
     if resuming_has_unknown_effect(state) {
         let result = paused(RunStatus::Uncertain, UNKNOWN_EFFECT.into());
@@ -550,7 +571,9 @@ pub(super) async fn preflight(
             // Check once here; the run has its own durable reservation before
             // the first model call. A repeated wake while still waiting never
             // reaches request admission.
-            transition(ctx, Disposition::Runnable)?;
+            if !foreground_follow {
+                transition(ctx, Disposition::Runnable)?;
+            }
             task.push_str(
                 "
 
@@ -610,7 +633,8 @@ pub(super) async fn preflight(
         Err(stop) => {
             let next_status = stop_status(stop);
             let mut reason = stop_reason(stop);
-            if next_status == RunStatus::Cancelled && !disposition.terminal() {
+            if next_status == RunStatus::Cancelled && !disposition.terminal() && !foreground_follow
+            {
                 if verifier.waits_for_review()
                     && ctx
                         .acp_cancellation

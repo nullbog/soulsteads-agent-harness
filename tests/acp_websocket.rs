@@ -344,6 +344,93 @@ async fn handshake_and_workspace_guards_run_before_session_admission() {
 }
 
 #[tokio::test]
+async fn websocket_replays_large_history_in_order_and_releases_interrupted_load() {
+    // Larger than the production queue's update count; enough bytes to also
+    // keep a disconnected reader from finishing entirely in socket buffers.
+    const ROWS: usize = 8_600;
+    let dir = tempfile::tempdir().unwrap();
+    let provider = start(vec![]).await;
+    let root = dir.path().canonicalize().unwrap();
+    let setup = Setup::new(&root, &provider.url);
+    let service = Service::start(&setup, None).await;
+    let mut first = service.peer().await;
+    first.init().await;
+    let sid = first.new_session(&setup.workspace()).await;
+    let path = setup.session_path(&sid);
+    let mut seed = std::fs::read(&path).unwrap();
+    let header: Value = serde_json::from_slice(&seed).unwrap();
+    let run = uuid::Uuid::new_v4().to_string();
+    let padding = "x".repeat(1024);
+    let text = |i| format!("history-message-{i:04}:{padding}");
+    let mut append = |record: Value| {
+        serde_json::to_writer(&mut seed, &record).unwrap();
+        seed.push(b'\n');
+    };
+    append(json!({"ts_ms":1,"kind":"run_admitted","run_id":run}));
+    append(
+        json!({"ts_ms":2,"kind":"run_started","run_id":run,"system_sha256":header["system_sha256"]}),
+    );
+    for i in 0..ROWS {
+        append(json!({"ts_ms":i+3,"kind":"user_message","run_id":run,"content":text(i)}));
+    }
+    append(json!({"ts_ms":ROWS+3,"kind":"run_finished","run_id":run,"status":"completed"}));
+    std::fs::write(&path, &seed).unwrap();
+    let load = || json!({"sessionId":sid,"cwd":setup.workspace(),"mcpServers":[]});
+
+    first.send(rpc(3, "session/load", load())).await;
+    let early = first.recv().await;
+    assert_eq!(early["method"], "session/update");
+    assert_eq!(
+        early.pointer("/params/update/content/text"),
+        Some(&json!(text(0)))
+    );
+    drop(first);
+
+    // Reattach on a fresh socket after the first load is interrupted.
+    let mut second = service.peer().await;
+    second.init().await;
+    tokio::time::timeout(WAIT, async {
+        for id in 3..100 {
+            let reply = second.call(id, "session/resume", load()).await;
+            if reply.get("result").is_some() {
+                return;
+            }
+            assert_eq!(
+                reply["error"]["message"],
+                "session is attached to another ACP connection"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("disconnected load retained its session attachment");
+    })
+    .await
+    .unwrap();
+    second.send(rpc(101, "session/load", load())).await;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        for i in 0..ROWS {
+            let update = second.recv().await;
+            assert_eq!(
+                update["method"], "session/update",
+                "response before replay row {i}"
+            );
+            assert_eq!(update["params"]["sessionId"], sid);
+            assert_eq!(
+                update.pointer("/params/update/content/text"),
+                Some(&json!(text(i)))
+            );
+        }
+        let completed = second.recv().await;
+        assert_eq!(completed["id"], 101);
+        assert!(completed.get("result").is_some(), "{completed}");
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), seed);
+    assert!(provider.requests.lock().unwrap().is_empty());
+    service.stop().await;
+}
+
+#[tokio::test]
 async fn websocket_reports_rejected_batches_and_keeps_message_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let provider = start(vec![]).await;

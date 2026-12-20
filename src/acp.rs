@@ -94,6 +94,7 @@ struct Shared {
     initialized: AtomicBool,
     goal_status: OnceLock<bool>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    pending_load: Mutex<Option<String>>,
     runs: Mutex<tokio::task::JoinSet<()>>,
     corrections: Mutex<steering::Corrections>,
     remote: Option<RemoteAttachment>,
@@ -120,6 +121,38 @@ impl Drop for RemoteAttachment {
             .lock()
             .unwrap()
             .retain(|_, owner| *owner != self.id);
+    }
+}
+
+/// Reserve one in-flight WebSocket load without making it a prompt owner.
+struct LoadReservation {
+    shared: Arc<Shared>,
+    sid: String,
+    new_attachment: bool,
+}
+
+impl LoadReservation {
+    fn attach(mut self, session: Arc<Session>) {
+        self.shared
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(self.sid.clone(), session);
+        self.new_attachment = false;
+    }
+}
+
+impl Drop for LoadReservation {
+    fn drop(&mut self) {
+        if self.new_attachment {
+            if let Some(remote) = &self.shared.remote {
+                let mut attachments = remote.scope.attachments.lock().unwrap();
+                if attachments.get(&self.sid) == Some(&remote.id) {
+                    attachments.remove(&self.sid);
+                }
+            }
+        }
+        self.shared.pending_load.lock().unwrap().take();
     }
 }
 
@@ -558,6 +591,12 @@ pub fn map_outcome(o: &RunOutcome) -> Result<s::PromptResponse, acp::Error> {
     let reason = o.reason.clone().unwrap_or_default();
     let stop = match o.status {
         RunStatus::Completed if reason.contains("finish_reason=length") => s::StopReason::MaxTokens,
+        RunStatus::Failed
+            if reason.contains("finish_reason=content_filter")
+                || reason.contains("response_refusal") =>
+        {
+            s::StopReason::Refusal
+        }
         RunStatus::Completed if reason.contains("finish_reason=content_filter") => {
             s::StopReason::Refusal
         }
@@ -845,10 +884,19 @@ impl Shared {
     fn reserve(&self, key: &str, session: Arc<Session>) -> Result<bool, acp::Error> {
         let max = self.loaded.config.limits.max_acp_sessions;
         let mut sessions = self.sessions.lock().unwrap();
+        let loading = self.pending_load.lock().unwrap();
+        if loading.as_deref() == Some(key) {
+            return Err(invalid_params("session history is still loading"));
+        }
         if sessions.contains_key(key) {
             return Ok(false);
         }
-        if sessions.len() >= max {
+        let reserved = usize::from(
+            loading
+                .as_ref()
+                .is_some_and(|sid| !sessions.contains_key(sid)),
+        );
+        if sessions.len() + reserved >= max {
             return Err(rpc(
                 acp::Error::invalid_request(),
                 format!("session limit reached: this connection already holds {max} sessions (limits.max_acp_sessions); slots are held until the connection closes"),
@@ -921,6 +969,9 @@ impl Shared {
         req: &s::SetSessionConfigOptionRequest,
     ) -> Result<s::SetSessionConfigOptionResponse, acp::Error> {
         self.require_init()?;
+        if self.pending_load.lock().unwrap().as_deref() == Some(req.session_id.0.as_ref()) {
+            return Err(invalid_params("session history is still loading"));
+        }
         let session = self
             .sessions
             .lock()
@@ -1146,7 +1197,20 @@ impl Shared {
             fresh_goal: None,
         });
         let reserved = self.reserve(sid, session.clone())?;
-        let r = self.restore_reserved(sid, &session, replay);
+        let r = self
+            .restore_updates(sid, &session, replay.is_some())
+            .and_then(|updates| {
+                if let Some(cx) = replay {
+                    for update in updates {
+                        notify(
+                            cx,
+                            None,
+                            s::SessionNotification::new(sid.to_string(), update),
+                        )?;
+                    }
+                }
+                Ok(())
+            });
         match &r {
             Ok(()) => {
                 if let Some((remote, attachments)) = &mut attachments {
@@ -1163,12 +1227,70 @@ impl Shared {
         r
     }
 
-    fn restore_reserved(
+    fn reserve_remote_load(
+        self: &Arc<Self>,
+        req: &s::LoadSessionRequest,
+    ) -> Result<(LoadReservation, Arc<Session>), acp::Error> {
+        self.require_init()?;
+        let (workspace, client_mcp) = self.check_session_params(
+            &req.cwd,
+            &req.additional_directories,
+            &req.mcp_servers,
+            req.system_prompt.is_some(),
+        )?;
+        let sid = req.session_id.0.to_string();
+        let remote = self.remote.as_ref().expect("WebSocket load");
+        let mut owners = remote.scope.attachments.lock().unwrap();
+        if remote.wire.cancel.is_cancelled() {
+            return Err(invalid_params("ACP WebSocket connection is closing"));
+        }
+        if owners.get(&sid).is_some_and(|owner| *owner != remote.id) {
+            return Err(invalid_params(
+                "session is attached to another ACP connection",
+            ));
+        }
+        let sessions = self.sessions.lock().unwrap();
+        let mut pending = self.pending_load.lock().unwrap();
+        if pending.is_some() {
+            return Err(invalid_params(
+                "a session history is already loading on this connection",
+            ));
+        }
+        match sessions.get(&sid) {
+            Some(found) if found.active.lock().unwrap().is_some() => {
+                return Err(invalid_params("session has a prompt turn in flight"));
+            }
+            None if sessions.len() >= self.loaded.config.limits.max_acp_sessions => {
+                return Err(invalid_params(
+                    "session limit reached while loading history",
+                ));
+            }
+            _ => {}
+        }
+        let new_attachment = owners.insert(sid.clone(), remote.id).is_none();
+        *pending = Some(sid.clone());
+        Ok((
+            LoadReservation {
+                shared: self.clone(),
+                sid,
+                new_attachment,
+            },
+            Arc::new(Session {
+                workspace,
+                client_mcp,
+                model: Mutex::new(None),
+                active: Mutex::new(None),
+                fresh_goal: None,
+            }),
+        ))
+    }
+
+    fn restore_updates(
         &self,
         sid: &str,
         session: &Session,
-        replay: Option<&Conn>,
-    ) -> Result<(), acp::Error> {
+        replay: bool,
+    ) -> Result<Vec<s::SessionUpdate>, acp::Error> {
         if self
             .sessions
             .lock()
@@ -1212,22 +1334,16 @@ impl Shared {
         engine
             .check_history_images(sid, &state.messages)
             .map_err(|e| map_harness(&e))?;
-        if let Some(cx) = replay {
+        if replay {
             let records = engine.store.records(sid).map_err(|e| map_harness(&e))?;
             let dangling: Vec<String> = state
                 .dangling
                 .iter()
                 .map(|d| d.attempt_id.clone())
                 .collect();
-            for u in replay_updates(&records, &dangling) {
-                notify(
-                    cx,
-                    self.remote.as_ref().map(|remote| remote.wire.as_ref()),
-                    s::SessionNotification::new(sid.to_string(), u),
-                )?;
-            }
+            return Ok(replay_updates(&records, &dangling));
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     fn supports_retry(&self) -> bool {
@@ -1257,6 +1373,9 @@ impl Shared {
     fn begin_prompt(&self, req: &s::PromptRequest) -> Result<PromptTurn, acp::Error> {
         self.require_init()?;
         let sid = req.session_id.0.to_string();
+        if self.pending_load.lock().unwrap().as_deref() == Some(&sid) {
+            return Err(invalid_params("session history is still loading"));
+        }
         let session = self
             .sessions
             .lock()
@@ -1620,6 +1739,7 @@ async fn serve_connection(
         initialized: AtomicBool::new(false),
         goal_status: OnceLock::new(),
         sessions: Mutex::new(HashMap::new()),
+        pending_load: Mutex::new(None),
         runs: Mutex::new(tokio::task::JoinSet::new()),
         corrections: Mutex::new(Default::default()),
         remote,
@@ -1698,21 +1818,69 @@ async fn serve_connection(
             acp::on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: s::LoadSessionRequest, responder, cx| match s4.restore_session(
-                &req.session_id,
-                &req.cwd,
-                &req.additional_directories,
-                &req.mcp_servers,
-                req.system_prompt.is_some(),
-                Some(&cx),
-            ) {
-                Ok(()) => {
-                    let mut response = s::LoadSessionResponse::new();
-                    response.config_options = s4.model_options(None);
-                    responder.respond(response)?;
-                    s4.advertise_retry(&cx, req.session_id)
+            async move |req: s::LoadSessionRequest, responder, cx| {
+                if let Some(remote) = &s4.remote {
+                    let (reservation, session) = match s4.reserve_remote_load(&req) {
+                        Ok(value) => value,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
+                    let wire = remote.wire.clone();
+                    let sh = s4.clone();
+                    spawn_reaping(&s4.runs, async move {
+                        let result = async {
+                            let sid = reservation.sid.clone();
+                            let updates = sh.restore_updates(&sid, &session, true)?;
+                            for update in updates {
+                                wire.notify_replay(
+                                    &cx,
+                                    s::SessionNotification::new(sid.clone(), update),
+                                )
+                                .await?;
+                            }
+                            if sh.supports_retry() {
+                                let update =
+                                    s::AvailableCommandsUpdate::new(vec![s::AvailableCommand::new(
+                                    "retry",
+                                    "Reattach to this session's receipt-backed Workboard goal",
+                                )]);
+                                wire.notify_replay(
+                                    &cx,
+                                    s::SessionNotification::new(
+                                        sid,
+                                        s::SessionUpdate::AvailableCommandsUpdate(update),
+                                    ),
+                                )
+                                .await?;
+                            }
+                            if wire.cancel.is_cancelled() {
+                                return Err(invalid_params("ACP WebSocket connection is closing"));
+                            }
+                            reservation.attach(session);
+                            let mut response = s::LoadSessionResponse::new();
+                            response.config_options = sh.model_options(None);
+                            Ok(response)
+                        }
+                        .await;
+                        let _ = responder.respond_with_result(result);
+                    });
+                    return Ok(());
                 }
-                Err(e) => responder.respond_with_error(e),
+                match s4.restore_session(
+                    &req.session_id,
+                    &req.cwd,
+                    &req.additional_directories,
+                    &req.mcp_servers,
+                    req.system_prompt.is_some(),
+                    Some(&cx),
+                ) {
+                    Ok(()) => {
+                        let mut response = s::LoadSessionResponse::new();
+                        response.config_options = s4.model_options(None);
+                        responder.respond(response)?;
+                        s4.advertise_retry(&cx, req.session_id)
+                    }
+                    Err(e) => responder.respond_with_error(e),
+                }
             },
             acp::on_receive_request!(),
         )

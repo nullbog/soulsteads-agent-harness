@@ -347,7 +347,13 @@ pub(super) async fn owner(
     } else {
         None
     };
-    let connect = connect_supervised_workboard(loaded, workspace.as_deref(), &executable, &cancel);
+    let connect = connect_supervised_workboard(
+        loaded,
+        workspace.as_deref(),
+        &executable,
+        (present.database.device, present.database.inode),
+        &cancel,
+    );
     let result = if let Some(recovery) = &recovery {
         let remaining = Duration::from_millis(recovery.deadline_ms.saturating_sub(now_ms() as u64));
         tokio::time::timeout(remaining, connect)
