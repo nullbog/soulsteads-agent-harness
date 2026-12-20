@@ -32,6 +32,7 @@ enum GoalStatusView {
     Human {
         goal: soulsteads_harness::journal::goals::Progress,
         last_check: Option<u128>,
+        reviewer_observed_at: Option<u128>,
         recorded_open_run: bool,
     },
 }
@@ -42,6 +43,7 @@ fn human_goal_status(
     session: &str,
     goal: &soulsteads_harness::journal::goals::Progress,
     last_check: Option<u128>,
+    reviewer_observed_at: Option<u128>,
     recorded_open_run: bool,
 ) -> String {
     use soulsteads_harness::journal::goals::{Disposition, Reason};
@@ -54,6 +56,12 @@ fn human_goal_status(
     };
     let reason = match goal.reason {
         Some(Reason::IndependentReview) => "independent review is pending",
+        Some(Reason::ReviewerPending) => "waiting on the A2A reviewer",
+        Some(Reason::ReviewerChanged) => "the original A2A reviewer binding could not be confirmed",
+        Some(Reason::ReviewerStopped) => "the A2A reviewer stopped without completing the review",
+        Some(Reason::ReviewerReadbackUnavailable) => {
+            "no valid A2A reviewer observation is available"
+        }
         Some(Reason::NoActionableWork) => "no eligible work is ready",
         Some(Reason::PermissionRequired) => "an operation needs permission",
         Some(Reason::ReadbackUnavailable) => "no fresh valid Workboard evidence",
@@ -81,13 +89,26 @@ fn human_goal_status(
     } else {
         "eligible if inactive; cancel-goal checks the writer lock"
     };
+    let (summary, reviewer_readback) = match &goal.reviewer {
+        Some(reviewer) => {
+            let observed = match (reviewer.last_state.as_deref(), reviewer_observed_at) {
+                (Some(state), Some(ms)) => format!("{state} at Unix ms {ms}"),
+                _ => "none recorded".into(),
+            };
+            (
+                format!("{disposition}. Stored goal reason: {reason}"),
+                format!(
+                    "\nLast exact A2A reviewer observation (not Workboard approval): {observed}."
+                ),
+            )
+        }
+        None => (format!("{disposition}: {reason}"), String::new()),
+    };
     format!(
-        "Goal {} (session {}, revision {})\n{}: {}.\nLast recorded check (may not have reached Workboard): {}.\nBudget remaining: {} model requests, {} tool calls.\nCancellation: {}.",
+        "Goal {} (session {}, revision {})\n{summary}.\nLast recorded check (may not have reached Workboard): {}.{reviewer_readback}\nBudget remaining: {} model requests, {} tool calls.\nCancellation: {}.",
         terminal_safe(&goal.binding.goal_id, false),
         terminal_safe(session, false),
         goal.revision,
-        disposition,
-        reason,
         check,
         goal.binding.max_requests.saturating_sub(goal.requests_reserved),
         goal.binding.max_tools.saturating_sub(goal.tools_reserved),
@@ -1454,6 +1475,7 @@ async fn main() -> ExitCode {
                         json!({
                             "type": "durable_goal_status", "version": 1, "session_id": session,
                             "goal_id": goal, "revision": progress.revision, "disposition": progress.disposition,
+                            "reason": "cancelled",
                         })
                     );
                     ExitCode::SUCCESS
@@ -1504,6 +1526,13 @@ async fn main() -> ExitCode {
                     }
                 }
                 let terminal = goal.disposition.terminal();
+                let reviewer_observed_at = goal.reviewer.as_ref().and_then(|reviewer| {
+                    records.iter().rev().find_map(|(ts, record)| match record {
+                        Record::GoalReviewerObserved { attempt_id, .. }
+                            if attempt_id == &reviewer.dispatch.attempt_id => Some(*ts),
+                        _ => None,
+                    })
+                });
                 if human {
                     let last_check = records.iter().rev().find_map(|(ts, record)| match record {
                         Record::GoalEvidence { .. } => Some(*ts),
@@ -1513,6 +1542,7 @@ async fn main() -> ExitCode {
                     return Ok((GoalStatusView::Human {
                         goal,
                         last_check,
+                        reviewer_observed_at,
                         recorded_open_run: recorded_open_run_id.is_some(),
                     }, terminal));
                 }
@@ -1599,6 +1629,7 @@ async fn main() -> ExitCode {
                     snapshot["reviewer"] = json!({
                         "peer": reviewer.dispatch.peer, "attempt_id": reviewer.dispatch.attempt_id,
                         "receipt_recorded": reviewer.receipt.is_some(), "state": reviewer.last_state,
+                        "last_observed_at_ms": reviewer_observed_at,
                     });
                 }
                 Ok((GoalStatusView::Json(snapshot), terminal))
@@ -1611,6 +1642,7 @@ async fn main() -> ExitCode {
                                 GoalStatusView::Human {
                                     goal,
                                     last_check,
+                                    reviewer_observed_at,
                                     recorded_open_run,
                                 } => {
                                     println!(
@@ -1619,6 +1651,7 @@ async fn main() -> ExitCode {
                                             &session,
                                             goal,
                                             *last_check,
+                                            *reviewer_observed_at,
                                             *recorded_open_run,
                                         )
                                     );

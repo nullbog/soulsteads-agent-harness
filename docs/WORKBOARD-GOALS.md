@@ -238,7 +238,10 @@ still working, the goal waits; another explicit resume may check again.
 A peer claiming it completed its task is not Workboard proof and adds no
 instructions to the model. Only a live Workboard read of the independently
 approved epic can complete the goal. `goal-status` shows reviewer metadata
-without the peer's message. This does not restart or reattach parent-owned
+without the peer's message. It distinguishes a pending A2A reviewer from a
+pending Workboard review and reports the exact reviewer attempt's recorded
+state and observation time. Workboard approval still requires its own live
+read. The status command reads the journal without restarting parent-owned
 child processes.
 
 ## Follow one goal in the foreground
