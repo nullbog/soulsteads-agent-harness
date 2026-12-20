@@ -291,6 +291,50 @@ request, tool and time limits. Start with this file:
 See the [recorded qualification results](QUALIFICATION.md) for installed
 local-model runs and their limits.
 
+### Checkpoint local file contents
+
+Use a checkpoint before a turn when you want the option to restore a few
+specific files afterward. This is separate from conversation history. It does
+not start an agent, change Git history, or undo remote effects such as a pushed
+commit, an API call, or a sent message.
+
+```bash
+soulsteads-harness workspace-checkpoint create --workspace ./project --path src/main.rs
+soulsteads-harness workspace-checkpoint restore --workspace ./project CHECKPOINT_ID
+soulsteads-harness workspace-checkpoint restore --workspace ./project CHECKPOINT_ID --apply-plan PLAN_TOKEN
+```
+
+The first command prints a checkpoint ID. The second is a read-only preview that
+lists exactly which files would change, with before/after sizes and SHA-256
+digests. Apply only after reviewing that plan. The token is tied to the
+checkpoint and the current workspace state. The command is not exposed as a
+Harness agent tool or provider operation. The plan token guards against stale
+previews; it does not isolate processes that already run with your OS access.
+
+The workspace must be separate from the Harness home and quiet during preview
+and apply: stop agents, editors that autosave, and other writers first. The
+checkpoint covers up to 32 existing, singly linked regular files (4 MiB total).
+Choose the worktree and select files outside Git administrative directories,
+including separate Git storage located inside a worktree.
+It does not create or delete workspace files, follow symlinks within the
+workspace, snapshot Git metadata, change modes, or rewind any other effects.
+It refuses workspace replacement or unrelated file/directory changes after
+capture. Dirty files outside the selected paths may already exist at capture
+and will not be touched. Workspaces with symlinks, special files, cross-filesystem mounts, or
+more than 8,192 inspected entries are refused. Do not use a workspace with
+same-filesystem bind mounts; those are not detected by this version.
+
+Checkpoint contents and pre-restore bytes are private files under
+`$SOULSTEADS_HARNESS_HOME/workspace-checkpoints/` (or the default Harness home).
+Treat them as sensitive. Restore stops before touching workspace files if it
+cannot sync the recovery record and its directory chain. An interrupted or
+failed restore is not automatically
+rolled back. Its `restore-*.json` file lists every affected path and holds the
+pre-restore bytes (arrays of byte values); compare each current hash to the
+listed hashes before recovering anything. A separate outcome file marks a
+completed or failed/possibly partial apply; its absence means the outcome is
+unknown. Multiple file writes are not one atomic filesystem transaction.
+
 ## Context, checkpoints and usage
 
 `limits.max_turns = 0` opts out of the per-run model turn ceiling; the

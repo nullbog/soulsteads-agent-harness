@@ -72,7 +72,31 @@ enum OAuthCredentialCommand {
 }
 
 #[derive(Subcommand)]
+enum WorkspaceCheckpointCmd {
+    /// Capture existing files; does not include Git history or remote effects.
+    Create {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long = "path", required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Preview by default. Apply only with the exact plan token from a preview.
+    Restore {
+        #[arg(long)]
+        workspace: PathBuf,
+        checkpoint: String,
+        #[arg(long, value_name = "PLAN_TOKEN")]
+        apply_plan: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
+    /// Checkpoint explicitly selected local file contents, or preview a restore.
+    WorkspaceCheckpoint {
+        #[command(subcommand)]
+        cmd: WorkspaceCheckpointCmd,
+    },
     /// Check pinned MCP OAuth metadata and optionally an existing token binding.
     McpOauthQualify {
         /// TOML file with the exact operator-approved URLs and scopes.
@@ -623,6 +647,29 @@ async fn main() -> ExitCode {
             Err(e) => fail(&e, true),
         };
     }
+    if let Cmd::WorkspaceCheckpoint { cmd } = &cli.cmd {
+        use soulsteads_harness::workspace_checkpoint;
+        let result = match cmd {
+            WorkspaceCheckpointCmd::Create { workspace, paths } => {
+                workspace_checkpoint::create(&home, workspace, paths)
+            }
+            WorkspaceCheckpointCmd::Restore {
+                workspace,
+                checkpoint,
+                apply_plan,
+            } => workspace_checkpoint::restore(&home, workspace, checkpoint, apply_plan.as_deref()),
+        };
+        return match result {
+            Ok(value) => {
+                println!("{value}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("workspace checkpoint refused: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Cmd::McpOauthQualify {
         pins,
         ca_file,
@@ -793,7 +840,7 @@ async fn main() -> ExitCode {
         );
     }
     match cli.cmd {
-        Cmd::Plugin { .. } | Cmd::McpOauthQualify { .. } => {
+        Cmd::Plugin { .. } | Cmd::WorkspaceCheckpoint { .. } | Cmd::McpOauthQualify { .. } => {
             unreachable!("handled without an agent config")
         }
         Cmd::McpSkills { cmd } => {
