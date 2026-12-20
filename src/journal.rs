@@ -23,6 +23,7 @@ pub mod compaction;
 pub mod consumer;
 pub mod evidence;
 pub mod fork;
+pub mod goal_inspection;
 pub mod goals;
 pub mod jobs;
 pub mod observation;

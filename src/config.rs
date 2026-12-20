@@ -834,9 +834,8 @@ pub struct McpServerConfig {
     /// The startup catalog remains the maximum set offered to this model.
     #[serde(default)]
     pub refresh_before_call: bool,
-    /// Offer a compact selector instead of all admitted schemas on the model wire.
-    #[serde(default)]
-    pub defer_tools: bool,
+    /// Offer schemas on demand. An explicit false opts into eager exposure.
+    pub defer_tools: Option<bool>,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -846,6 +845,10 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
+    pub(crate) fn defers_tools(&self) -> bool {
+        self.defer_tools.unwrap_or(true)
+    }
+
     pub fn validate(&self) -> Result<(), HarnessError> {
         let bad = |m: String| HarnessError::mcp(&self.name, "mcp_invalid_config", m);
         let n = &self.name;
@@ -971,7 +974,7 @@ impl McpServerConfig {
         if self.skills {
             canon["skills"] = serde_json::json!(true);
         }
-        if self.defer_tools {
+        if self.defer_tools == Some(true) {
             canon["defer_tools"] = serde_json::json!(true);
         }
         if self.refresh_before_call {
@@ -1195,7 +1198,10 @@ pub struct Limits {
     /// Seconds one MCP `tools/call` may take before it is abandoned as an
     /// unknown-effect attempt.
     pub mcp_call_timeout_secs: u64,
+    /// Maximum admitted tools per server. Admission considers the initial
+    /// pages through the first page that brings the advertised count over it.
     pub mcp_max_tools_per_server: usize,
+    /// Maximum pages in one MCP catalog scan, including guard verification.
     pub mcp_max_list_pages: usize,
     pub mcp_max_description_bytes: usize,
     pub mcp_max_schema_bytes: usize,

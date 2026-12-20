@@ -531,7 +531,11 @@ fn build_engine_from(
         mcp: opts.mcp,
         mcp_expected,
         skills: skill_set,
-        goal: cfg.goal.clone().map(goal::WorkboardGoal::new).transpose()?,
+        goal: cfg
+            .goal
+            .clone()
+            .map(|goal| goal::WorkboardGoal::new(goal, &cfg.mcp_servers, ws_path.as_deref()))
+            .transpose()?,
         before_stop: cfg
             .hooks
             .before_stop
