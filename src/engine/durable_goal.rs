@@ -1,7 +1,9 @@
 //! Goal admission and accounting under the existing Engine's session writer.
 //! No job scheduling or effect recovery is done here.
 
-use super::{pre_check, stop_reason, stop_status, Ctx, Engine, RunOutcome, RunStatus};
+use super::{
+    pre_check, stop_reason, stop_status, Ctx, Engine, GoalRecoveryPoint, RunOutcome, RunStatus,
+};
 use crate::error::HarnessError;
 use crate::events::Event;
 use crate::goal::{GoalDecision, GoalState, REVIEW_READ_INTERVAL};
@@ -279,6 +281,62 @@ pub(super) fn check_retry(
     Ok(())
 }
 
+/// A supervisor can replace its first owner only at a clean, recorded review
+/// wait. Merely finding a dead process or a previously recorded receipt does
+/// not authorize work at a different boundary.
+pub(super) fn check_supervised_wait(
+    engine: &Engine,
+    state: &SessionState,
+    records: &[Record],
+) -> Result<(GoalRecoveryPoint, u64), HarnessError> {
+    if !engine
+        .goal
+        .as_ref()
+        .is_some_and(|goal| goal.waits_for_review())
+    {
+        return Err(invalid(
+            "supervised recovery requires foreground Workboard review",
+        ));
+    }
+    check_retry(engine, state, records)?;
+    let Some(progress) = goals::progress(records)? else {
+        return Err(invalid("supervised recovery found no bound goal"));
+    };
+    let Some(run_id) = &state.open_run else {
+        return Err(invalid("the original goal run already ended"));
+    };
+    let latest_decision = records.iter().rev().find(|record| {
+        matches!(
+            record,
+            Record::GoalDecision { .. } | Record::GoalReserved { .. }
+        )
+    });
+    let one_run = records
+        .iter()
+        .filter(|record| matches!(record, Record::RunStarted { .. }))
+        .count()
+        == 1;
+    if progress.disposition != Disposition::Waiting
+        || !one_run
+        || !state.unattempted.is_empty()
+        || !matches!(latest_decision, Some(Record::GoalDecision { run_id: waiting_run, decision, .. }) if waiting_run == run_id && decision == "wait")
+    {
+        return Err(invalid("the original run is outside its recorded review wait. Inspect the journal and reconcile before continuing"));
+    }
+    let deadline_ms = progress.binding.deadline_ms;
+    if deadline_ms <= crate::events::now_ms() as u64 {
+        return Err(invalid("the original goal deadline has expired"));
+    }
+    Ok((
+        GoalRecoveryPoint {
+            goal_id: progress.binding.goal_id,
+            run_id: run_id.clone(),
+            records: state.records,
+        },
+        deadline_ms,
+    ))
+}
+
 /// An explicit resume checks authority before admitting any further inference.
 /// The opt-in owner can also wait for the exact receipt-backed review.
 #[allow(clippy::too_many_arguments)]
@@ -292,6 +350,7 @@ pub(super) async fn preflight(
     cancel: &CancellationToken,
     deadline: Instant,
     wait_for_review: bool,
+    supervised_recovery: bool,
 ) -> Result<Option<RunOutcome>, HarnessError> {
     let (Some(current), Some(verifier)) = (ctx.goal_progress.as_ref(), engine.goal.as_ref()) else {
         return Ok(None);
@@ -310,6 +369,9 @@ pub(super) async fn preflight(
     };
     let goal_id = current.binding.goal_id.clone();
     let disposition = current.disposition;
+    let no_recovery_budget = supervised_recovery
+        && (current.requests_reserved >= current.binding.max_requests
+            || current.tools_reserved >= current.binding.max_tools);
     if disposition == Disposition::Cancelled || cancel.is_cancelled() {
         let reason = if verifier.waits_for_review()
             && !disposition.terminal()
@@ -474,6 +536,16 @@ pub(super) async fn preflight(
             RunStatus::Blocked,
             "completed goal no longer verifies; start a new goal".into(),
         )),
+        Ok(GoalDecision::Continue { .. }) if no_recovery_budget => {
+            let reason = "goal_limits: no model request or tool call remains for the next step";
+            ctx.journal.append(&Record::GoalDecision {
+                run_id: String::new(),
+                decision: "readback".into(),
+                feedback: Some(reason.into()),
+            })?;
+            transition(ctx, Disposition::Blocked)?;
+            Some(status(RunStatus::LimitExceeded, reason.into()))
+        }
         Ok(GoalDecision::Continue { next_step }) => {
             // Check once here; the run has its own durable reservation before
             // the first model call. A repeated wake while still waiting never

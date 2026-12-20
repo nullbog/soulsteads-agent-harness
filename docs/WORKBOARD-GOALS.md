@@ -163,6 +163,40 @@ A durable goal session cannot be forked as a conversation. Start a new goal
 instead; a fork must not copy evidence without the original goal ownership
 and cumulative budgets.
 
+## Recover one foreground owner loss on Linux
+
+To start a new Workboard goal with one automatic recovery attempt, use:
+
+```sh
+soulsteads-harness --config ./agent.toml --home ./agent-state \
+  run --recover-once "Prepare the initial report and wait for independent review"
+```
+
+The command stays in the foreground and prints its session ID. Stop the
+**supervisor** with Ctrl-C, SIGTERM or SIGHUP. A hard kill of its child owner
+counts as process loss, so send a deliberate stop to the supervisor. The
+replacement can start only after the original owner and its descendants
+have exited and the original session has a clean recorded submission and
+review wait. A graceful exit or cancellation ends the invocation. The
+supervisor never relaunches itself. A second owner loss, supervisor exit or
+reboot requires the existing operator recovery procedure.
+
+Use the existing foreground review configuration with one bound stdio
+Workboard server. Set its command to the absolute path to the native
+`soulsteads-workboard` executable and its arguments to
+`["--db", "/absolute/path/to/workboard.sqlite3", "mcp"]`. Pass only
+`WORKBOARD_API_KEY` and allow only `workboard_execute` on that server. The
+database, agent configuration and Harness state must be outside the granted
+workspace. The supported local tools are the scoped file tools. This mode uses
+independent Workboard reviewers and does not require any approval override.
+
+Recovery retains the original absolute deadline, reservations, exact
+submission and grant checks. If the journal or tool effects are uncertain,
+the worker's authority changed, or the current review evidence disagrees,
+inspect the original session with `goal-status SESSION` and reconcile with
+Workboard before trying `/retry`. The replacement uses live Workboard evidence
+and can verify an already-approved report without another model request.
+
 See the [Workboard team example](../examples/workboard-team/README.md) for an
 operator-run workflow that publishes exact small artifacts from separately
 assigned workers and checks their current receipts before independent review.

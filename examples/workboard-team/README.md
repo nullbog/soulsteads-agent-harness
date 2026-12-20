@@ -93,6 +93,11 @@ Start the lead with its normal Harness Workboard goal config and a file grant
 for its own workspace. Configure the lead’s artifact manifest to cover the
 staged file name, in this example `invoice.py`. Have the lead read each current
 child receipt through Workboard and submit the exact digest of its own file.
+On Linux, the lead can opt in to [one foreground recovery](../../docs/WORKBOARD-GOALS.md#recover-one-foreground-owner-loss-on-linux)
+with `run --recover-once`. Start only the lead in that supervisor. Keep its
+file grants scoped to its own workspace and use the native Workboard writer.
+The reviewer can supply the digest of exact proposed bytes in a correction
+when the lead has no configured hashing tool.
 Include one evidence entry per child, with the issue key as `reference` and the
 following exact `summary` format, using the actual values from Workboard:
 
@@ -144,7 +149,9 @@ with the corrected submission ID and revision before deciding on approval.
   affected child through normal Workboard transitions. Re-pin its receipt and
   submit a new parent revision citing the verified current children.
 - **Lead process unexpectedly exits during pending review.** Inspect with
-  `goal-status`. Use the original workspace, config and state, and follow
+  `goal-status`. A running `--recover-once` supervisor can reattach its one
+  eligible owner to the same review wait. Otherwise use the original workspace,
+  config and state, and follow
   the existing [same-goal resume](../../docs/WORKBOARD-GOALS.md#resume-the-same-goal)
   instructions. Starting a replacement lead can break ownership and budgets.
 

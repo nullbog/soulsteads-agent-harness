@@ -23,16 +23,19 @@ use crate::events::{now_ms, Envelope, Event, EventSink};
 use crate::goal::{GoalState, WorkboardGoal};
 use crate::hooks::{self, BeforeStopHook, Entry, EvidenceRef, Verdict};
 use crate::instructions::sha256_hex;
-use crate::journal::{ContextLimit, Journal, Record, SessionIdentity, SessionState, SessionStore};
+use crate::journal::{
+    ContextLimit, Journal, Record, SessionIdentity, SessionLock, SessionState, SessionStore,
+};
 use crate::policy::{ApprovalDecision, ApprovalMode, ApprovalRequest, Approver, Policy};
 use crate::provider::{Message, ModelRequest, Provider, ToolCall};
 use crate::tools::{Effect, Tool, ToolError, ToolRegistry};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -84,6 +87,16 @@ pub struct RunRequest {
     pub allow_grants_change: bool,
 }
 
+fn empty_review_request(session_id: String) -> RunRequest {
+    RunRequest {
+        task: String::new(),
+        session_id: Some(session_id),
+        ack_interrupted: vec![],
+        allow_instruction_change: false,
+        allow_grants_change: false,
+    }
+}
+
 /// The workspace/tool grants a session is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantsIdentity {
@@ -131,7 +144,28 @@ struct RunInputs {
     deadline: Option<Instant>,
     fresh_goal: Option<FreshGoalSession>,
     review: ReviewRun,
+    recovery: Option<Arc<GoalRecovery>>,
     acp_cancellation: Option<AcpCancellation>,
+}
+
+/// The exact journal boundary a supervising caller inspected after process loss.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct GoalRecoveryPoint {
+    pub goal_id: String,
+    run_id: String,
+    records: usize,
+}
+
+/// An in-memory admission under the existing session writer lock. The caller
+/// keeps it alive through connector shutdown. Sharing the handle keeps the
+/// lock alive but does not grant another recovery attempt.
+pub struct GoalRecovery {
+    pub point: GoalRecoveryPoint,
+    pub deadline_ms: u64,
+    session_id: String,
+    journal: PathBuf,
+    lock: SessionLock,
+    consumed: AtomicBool,
 }
 
 /// A lost ACP socket ends the local run. A known operator cancellation
@@ -1203,18 +1237,68 @@ impl Engine {
             ));
         }
         self.run_owned(
-            RunRequest {
-                task: String::new(),
-                session_id: Some(session_id),
-                ack_interrupted: vec![],
-                allow_instruction_change: false,
-                allow_grants_change: false,
-            },
+            empty_review_request(session_id),
             cancel,
             None,
             RunInputs {
                 review,
                 acp_cancellation,
+                ..RunInputs::default()
+            },
+        )
+        .await
+    }
+
+    /// Claim a clean, single-run review wait before starting a connector.
+    /// A restarted child supplies the exact point inspected by its parent.
+    pub fn claim_goal_recovery(
+        &self,
+        session_id: &str,
+        expected: Option<&GoalRecoveryPoint>,
+    ) -> Result<GoalRecovery, HarnessError> {
+        let journal = self.store.path(session_id)?;
+        let lock = self.store.lock(session_id)?;
+        let state = self.store.inspect(session_id)?;
+        self.check_resume(&state, &empty_review_request(session_id.into()))?;
+        let records = self.store.records(session_id)?;
+        let (point, deadline_ms) = durable_goal::check_supervised_wait(self, &state, &records)?;
+        if expected.is_some_and(|expected| expected != &point) {
+            return Err(HarnessError::SessionInvalid(
+                "the waiting session changed before recovery admission".into(),
+            ));
+        }
+        Ok(GoalRecovery {
+            point,
+            deadline_ms,
+            session_id: session_id.into(),
+            journal,
+            lock,
+            consumed: AtomicBool::new(false),
+        })
+    }
+
+    /// Use normal strict retry admission with the existing writer lock already
+    /// held. The first call to enter the future permanently consumes the
+    /// claim, including if the attempt fails, is cancelled, or is dropped.
+    pub async fn recover_goal_review(
+        &self,
+        recovery: Arc<GoalRecovery>,
+        cancel: CancellationToken,
+    ) -> Result<RunOutcome, HarnessError> {
+        // The bit grants one attempt. The Arc separately keeps the writer
+        // lock alive for connector cleanup, even after the attempt returns.
+        if recovery.consumed.swap(true, Ordering::Relaxed) {
+            return Err(HarnessError::SessionInvalid(
+                "the goal recovery claim was already consumed".into(),
+            ));
+        }
+        self.run_owned(
+            empty_review_request(recovery.session_id.clone()),
+            cancel,
+            None,
+            RunInputs {
+                review: ReviewRun::Retry,
+                recovery: Some(recovery),
                 ..RunInputs::default()
             },
         )
@@ -1430,6 +1514,7 @@ impl Engine {
             deadline,
             fresh_goal,
             review,
+            recovery,
             acp_cancellation,
         }: RunInputs,
     ) -> Result<RunOutcome, HarnessError> {
@@ -1447,7 +1532,18 @@ impl Engine {
             .clone()
             .or(new_session_id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let lock = self.store.lock(&session_id)?;
+        let acquired;
+        let lock = if let Some(recovery) = &recovery {
+            if recovery.journal != self.store.path(&session_id)? {
+                return Err(HarnessError::SessionInvalid(
+                    "goal recovery belongs to a different session store".into(),
+                ));
+            }
+            &recovery.lock
+        } else {
+            acquired = self.store.lock(&session_id)?;
+            &acquired
+        };
         let wait_for_review = review != ReviewRun::Ordinary;
         if review == ReviewRun::Retry {
             // Inspect under the same writer lock as admission and reject
@@ -1456,6 +1552,14 @@ impl Engine {
             self.check_resume(&state, &req)?;
             let records = self.store.records(&session_id)?;
             durable_goal::check_retry(self, &state, &records)?;
+            if let Some(recovery) = &recovery {
+                let (point, _) = durable_goal::check_supervised_wait(self, &state, &records)?;
+                if recovery.point != point || cancel.is_cancelled() {
+                    return Err(HarnessError::SessionInvalid(
+                        "the recovery admission changed or was stopped".into(),
+                    ));
+                }
+            }
         }
         // Report (never fix) loose pre-existing state; computed before anything
         // is created so only what an earlier build or the operator made shows.
@@ -1523,7 +1627,7 @@ impl Engine {
             ));
                 }
             }
-            let (mut j, st) = self.store.open_for_run(&session_id, &lock)?;
+            let (mut j, st) = self.store.open_for_run(&session_id, lock)?;
             (instr_change, grants_change) = self.check_resume(&st, &req)?;
             // Inbox files left by a dead owner: injected ones are only deleted,
             // the rest end rejected. Never replayed.
@@ -1821,6 +1925,7 @@ impl Engine {
                 &cancel,
                 deadline,
                 wait_for_review,
+                recovery.is_some(),
             )
             .await?
             {

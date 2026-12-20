@@ -329,6 +329,29 @@ impl McpHost {
         limits: &Limits,
         cancel: &CancellationToken,
     ) -> Result<McpHost, HarnessError> {
+        Self::connect_with_lifetime(configs, limits, cancel, false).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn connect_owned_stdio(
+        configs: &[McpServerConfig],
+        limits: &Limits,
+        cancel: &CancellationToken,
+    ) -> Result<McpHost, HarnessError> {
+        if !matches!(configs, [config] if config.transport == McpTransport::Stdio) {
+            return Err(HarnessError::Config(
+                "a supervised goal requires one operator-owned stdio Workboard server".into(),
+            ));
+        }
+        Self::connect_with_lifetime(configs, limits, cancel, true).await
+    }
+
+    async fn connect_with_lifetime(
+        configs: &[McpServerConfig],
+        limits: &Limits,
+        cancel: &CancellationToken,
+        kill_with_owner: bool,
+    ) -> Result<McpHost, HarnessError> {
         let mut host = McpHost::empty(limits);
         let mut seen = BTreeSet::new();
         for c in configs {
@@ -345,7 +368,7 @@ impl McpHost {
             let deadline = Instant::now() + timeout;
             let r = tokio::select! {
                 _ = cancel.cancelled() => Err(HarnessError::mcp(&c.name, "mcp_connect_failed", "cancelled while connecting")),
-                r = tokio::time::timeout_at(deadline, connect_one(c, limits, deadline)) => match r {
+                r = tokio::time::timeout_at(deadline, connect_one(c, limits, deadline, kill_with_owner)) => match r {
                     Ok(r) => r,
                     Err(_) => Err(HarnessError::mcp(&c.name, "mcp_connect_failed",
                         format!("no usable handshake and tool list within {}s (limits.mcp_connect_timeout_secs)", timeout.as_secs()))),
@@ -819,6 +842,7 @@ async fn start_transport(
     legacy: bool,
     changed: &Arc<AtomicBool>,
     oauth: Option<&SessionSlot>,
+    _kill_with_owner: bool,
 ) -> Result<Started, (HarnessError, bool)> {
     let name = cfg.name.as_str();
     let mut info = client_info();
@@ -872,6 +896,10 @@ async fn start_transport(
             }
             // Own process group so the whole tree can be killed on every exit path.
             cmd.process_group(0);
+            #[cfg(target_os = "linux")]
+            if _kill_with_owner {
+                crate::process_lifetime::kill_with_parent(&mut cmd);
+            }
             let (transport, stderr) = TokioChildProcess::builder(cmd)
                 .stderr(Stdio::piped())
                 .spawn()
@@ -966,6 +994,7 @@ async fn connect_one(
     cfg: &McpServerConfig,
     limits: &Limits,
     deadline: Instant,
+    kill_with_owner: bool,
 ) -> Result<Server, HarnessError> {
     let name = cfg.name.as_str();
     let changed = Arc::new(AtomicBool::new(false));
@@ -1001,14 +1030,17 @@ async fn connect_one(
                 "OAuth MCP startup authorization refused",
             )
         })?;
-    let (service, group) = match start_transport(cfg, false, &changed, oauth_transport).await {
-        Ok(s) => s,
-        Err((_, true)) => match start_transport(cfg, true, &changed, oauth_transport).await {
+    let (service, group) =
+        match start_transport(cfg, false, &changed, oauth_transport, kill_with_owner).await {
             Ok(s) => s,
+            Err((_, true)) => {
+                match start_transport(cfg, true, &changed, oauth_transport, kill_with_owner).await {
+                    Ok(s) => s,
+                    Err((e, _)) => return Err(e),
+                }
+            }
             Err((e, _)) => return Err(e),
-        },
-        Err((e, _)) => return Err(e),
-    };
+        };
 
     // From here any failure must tear the connection down.
     let fail = |svc: RunningService<RoleClient, Handler>, grp: Option<ProcGroup>, e| async move {

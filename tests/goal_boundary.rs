@@ -1355,6 +1355,223 @@ async fn chat_retry_reattaches_without_a_prompt_or_a_second_writer() {
     restarted_owner_waits_for_review(true).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_recovery_claim_is_consumed_even_if_the_attempt_stops_or_fails() {
+    use soulsteads_harness::events::{Envelope, Event, EventSink};
+    use soulsteads_harness::{
+        build_engine_with, build_offline_engine, EngineOptions, HarnessError,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    struct Gate {
+        starts: AtomicUsize,
+        entered: mpsc::SyncSender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl EventSink for Gate {
+        fn emit(&self, env: &Envelope) {
+            if matches!(env.event, Event::SessionStarted { .. }) {
+                assert_eq!(
+                    self.starts.fetch_add(1, Ordering::SeqCst),
+                    0,
+                    "a second invocation entered SessionStarted with the shared claim"
+                );
+                self.entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+        }
+    }
+
+    let mut pending = epic("in_review", 4);
+    pending["review"] = Value::Null;
+    let workboard = board(vec![
+        current(pending.clone()),
+        current(pending.clone()),
+        (
+            "writer_session",
+            StatusCode::OK,
+            json!({"agent":{"id":"worker","active":true}}),
+            None,
+        ),
+    ])
+    .await;
+    let model = start(vec![
+        ok(calls_body(&[(
+            "select",
+            "mcp_discover",
+            r#"{"tool":"mcp__board__workboard_execute"}"#,
+        )])),
+        ok(calls_body(&[(
+            "submit",
+            "mcp__board__workboard_execute",
+            r#"{"op":"issue_submit","key":"DEMO-1","expected_revision":3}"#,
+        )])),
+        ok(text_body("Original report")),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let extra = format!(
+        "[goal]\nurl={:?}\nviewer_key_env=\"RECOVERY_RACE_TEST_VIEWER\"\nproject=\"DEMO\"\nepic=\"DEMO-1\"\ncreated_at=42\nworker=\"worker\"\nwait_for_review=true\n{}",
+        workboard.url, writer_config(dir.path(), &workboard, Some(pending)),
+    );
+    let mut setup = Setup::new(dir.path(), &model.url);
+    setup.extra_toml = &extra;
+    let config = dir.path().join("agent.toml");
+    std::fs::write(&config, setup.toml()).unwrap();
+    let home = setup.home();
+    let mut owner = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"))
+        .kill_on_drop(true)
+        .env("RECOVERY_RACE_TEST_VIEWER", "wbv_fixture_viewer")
+        .env("WORKBOARD_API_KEY", "wb_fixture_worker")
+        .arg("--config")
+        .arg(&config)
+        .arg("--home")
+        .arg(&home)
+        .args(["run", "Submit and wait for review"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let session = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Ok(entries) = std::fs::read_dir(home.join("agents/tester/sessions")) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "jsonl")
+                        && std::fs::read_to_string(&path)
+                            .is_ok_and(|rows| rows.contains(r#""disposition":"waiting""#))
+                    {
+                        return path.file_stem().unwrap().to_string_lossy().into_owned();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("original owner reached review");
+    owner.kill().await.unwrap();
+
+    let loaded = soulsteads_harness::config::Config::load_for_home(&config, &home).unwrap();
+    let offline = build_offline_engine(&loaded, &home, None).unwrap();
+    let failed = Arc::new(offline.claim_goal_recovery(&session, None).unwrap());
+    let original = std::fs::read(setup.session_path(&session)).unwrap();
+    assert!(matches!(
+        offline.recover_goal_review(failed.clone(), CancellationToken::new()).await,
+        Err(HarnessError::Config(message)) if message.contains("not connected")
+    ));
+    let reuse_after_error = offline
+        .recover_goal_review(failed.clone(), CancellationToken::new())
+        .await;
+    assert!(matches!(
+        offline.claim_goal_recovery(&session, None),
+        Err(HarnessError::SessionLocked(_))
+    ));
+    let point = failed.point.clone();
+    drop(failed);
+    assert_eq!(
+        std::fs::read(setup.session_path(&session)).unwrap(),
+        original
+    );
+    let claim = Arc::new(offline.claim_goal_recovery(&session, Some(&point)).unwrap());
+    // The fixture MCP requires an exact test-only key. Set it explicitly in
+    // its child environment without modifying the test process environment.
+    let mut connector = soulsteads_harness::config::Config::load_for_home(&config, &home).unwrap();
+    connector.config.mcp_servers[0].env_pass.clear();
+    connector.config.mcp_servers[0]
+        .env
+        .insert("WORKBOARD_API_KEY".into(), "wb_fixture_worker".into());
+    let host = Arc::new(
+        soulsteads_harness::connect_mcp(&connector, &[], None, &CancellationToken::new())
+            .await
+            .unwrap(),
+    );
+    let (entered, at_gate) = mpsc::sync_channel(1);
+    let (release, released) = mpsc::sync_channel(1);
+    let sink = Arc::new(Gate {
+        starts: AtomicUsize::new(0),
+        entered,
+        release: Mutex::new(released),
+    });
+    let engine = build_engine_with(
+        &loaded,
+        &home,
+        sink.clone(),
+        EngineOptions {
+            mcp: Some(host.clone()),
+            ..EngineOptions::default()
+        },
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn({
+        let (engine, claim, cancel) = (engine.clone(), claim.clone(), cancel.clone());
+        async move { engine.recover_goal_review(claim, cancel).await }
+    });
+    tokio::task::spawn_blocking(move || at_gate.recv_timeout(Duration::from_secs(6)))
+        .await
+        .unwrap()
+        .expect("first caller opened its journal");
+    let before = std::fs::read(setup.session_path(&session)).unwrap();
+    let calls_before = workboard.seen.lock().unwrap().requests.len();
+    let models_before = model.requests.lock().unwrap().len();
+    let contender = tokio::spawn({
+        let (engine, claim) = (engine.clone(), claim.clone());
+        async move {
+            engine
+                .recover_goal_review(claim, CancellationToken::new())
+                .await
+        }
+    });
+    let denied = tokio::time::timeout(Duration::from_secs(3), contender).await;
+    let unchanged = std::fs::read(setup.session_path(&session)).unwrap() == before;
+    let no_reads = workboard.seen.lock().unwrap().requests.len() == calls_before;
+    let no_model = model.requests.lock().unwrap().len() == models_before;
+    cancel.cancel();
+    release.send(()).unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(4), task)
+        .await
+        .unwrap();
+    let reuse_after_cancel = engine
+        .recover_goal_review(claim.clone(), CancellationToken::new())
+        .await;
+    assert!(matches!(
+        offline.claim_goal_recovery(&session, None),
+        Err(HarnessError::SessionLocked(_))
+    ));
+    host.shutdown().await;
+    assert!(
+        matches!(denied, Ok(Ok(Err(HarnessError::SessionInvalid(message)))) if message.contains("already consumed")),
+        "shared claim was admitted a second time"
+    );
+    assert!(unchanged && no_reads && no_model);
+    assert_eq!(sink.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        first.unwrap().unwrap().status,
+        soulsteads_harness::RunStatus::Cancelled
+    );
+    for reuse in [reuse_after_error, reuse_after_cancel] {
+        assert!(
+            matches!(reuse, Err(HarnessError::SessionInvalid(message)) if message.contains("already consumed"))
+        );
+    }
+    let records = std::fs::read_to_string(setup.session_path(&session)).unwrap();
+    assert_eq!(
+        records
+            .lines()
+            .filter(|line| line.contains(r#""kind":"run_finished""#))
+            .count(),
+        1
+    );
+}
+
 async fn restarted_owner_waits_for_review(chat_retry: bool) {
     use std::{process::Stdio, time::Duration};
     use tokio::io::AsyncWriteExt;
@@ -1441,7 +1658,29 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
     })
     .await
     .expect("original owner reached review");
+    let recovery_engine = soulsteads_harness::build_offline_engine(
+        &soulsteads_harness::config::Config::load_for_home(&config, &home).unwrap(),
+        &home,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        recovery_engine.claim_goal_recovery(&session, None),
+        Err(soulsteads_harness::HarnessError::SessionLocked(_))
+    ));
     owner.kill().await.unwrap();
+    let claim = recovery_engine.claim_goal_recovery(&session, None).unwrap();
+    let point = claim.point.clone();
+    assert!(matches!(
+        recovery_engine.claim_goal_recovery(&session, Some(&point)),
+        Err(soulsteads_harness::HarnessError::SessionLocked(_))
+    ));
+    drop(claim);
+    drop(
+        recovery_engine
+            .claim_goal_recovery(&session, Some(&point))
+            .unwrap(),
+    );
     let retry = || {
         let mut cmd = invoke("chat");
         cmd.args(["--session", &session]).stdin(Stdio::piped());
@@ -1515,6 +1754,9 @@ async fn restarted_owner_waits_for_review(chat_retry: bool) {
     assert!(requests[3].contains("Report the observed result."));
     assert!(requests.iter().all(|request| !request.contains("/retry")));
     assert!(workboard.seen.lock().unwrap().expected.is_empty());
+    assert!(recovery_engine
+        .claim_goal_recovery(&session, Some(&point))
+        .is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1318,6 +1318,8 @@ pub struct Grants {
 pub struct Loaded {
     pub config: Config,
     pub config_dir: PathBuf,
+    /// Digest of the bytes parsed by this load, used to pin a supervised invocation.
+    pub config_sha256: String,
     /// The config file as given (used to keep command write grants away from
     /// it; see `check_command_authority`).
     pub config_file: PathBuf,
@@ -1383,6 +1385,7 @@ impl Config {
         Ok(Loaded {
             config,
             config_dir: dir,
+            config_sha256: crate::instructions::sha256_hex(text.as_bytes()),
             config_file: path.to_path_buf(),
         })
     }

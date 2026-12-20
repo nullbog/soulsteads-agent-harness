@@ -1,5 +1,7 @@
 mod operator_goal;
 mod operator_watch;
+#[cfg(target_os = "linux")]
+mod supervised_goal;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -122,6 +124,9 @@ enum Cmd {
         /// Reattach to this goal's foreground review wait with an empty task.
         #[arg(long, requires = "session", conflicts_with_all = ["ack", "allow_instruction_change", "allow_grants_change", "approve_ask", "image"])]
         wait_for_review: bool,
+        /// Linux only: recover one clean Workboard review wait if its owner crashes. Stop the supervisor with Ctrl-C or SIGTERM.
+        #[arg(long, conflicts_with_all = ["session", "wait_for_review", "ack", "allow_instruction_change", "allow_grants_change", "approve_ask", "ask_tty", "image"])]
+        recover_once: bool,
         /// Acknowledge an interrupted tool attempt by attempt id (see `show`);
         /// recorded as uncertain, never replayed.
         #[arg(long = "ack-interrupted")]
@@ -151,6 +156,15 @@ enum Cmd {
         #[command(flatten)]
         sel: Selection,
         #[arg(long, value_enum, default_value = "jsonl")]
+        format: Format,
+    },
+    #[cfg(target_os = "linux")]
+    #[command(name = "__goal-owner", hide = true)]
+    GoalOwner {
+        session: String,
+        #[command(flatten)]
+        sel: Selection,
+        #[arg(long, value_enum)]
         format: Format,
     },
     /// Interactive multi-turn session on the terminal: each input line is one
@@ -766,6 +780,7 @@ async fn main() -> ExitCode {
             task,
             session,
             wait_for_review,
+            recover_once,
             ack,
             allow_instruction_change,
             allow_grants_change,
@@ -839,6 +854,16 @@ async fn main() -> ExitCode {
             } else {
                 task
             };
+            if recover_once {
+                #[cfg(target_os = "linux")]
+                let outcome =
+                    supervised_goal::supervise(&mut loaded, &home, sel, format, task).await;
+                #[cfg(not(target_os = "linux"))]
+                let outcome = Err(HarnessError::Config(
+                    "--recover-once requires Linux process-tree containment".into(),
+                ));
+                return outcome.unwrap_or_else(|error| fail(&error, jsonl));
+            }
             let sink: Arc<dyn EventSink> = match format {
                 Format::Jsonl => Arc::new(JsonlSink),
                 Format::Text => Arc::new(TextSink::default()),
@@ -893,6 +918,18 @@ async fn main() -> ExitCode {
             match result {
                 Ok(o) => ExitCode::from(exit_code(o.status)),
                 Err(e) => fail(&e, jsonl),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::GoalOwner {
+            session,
+            sel,
+            format,
+        } => {
+            let jsonl = matches!(format, Format::Jsonl);
+            match supervised_goal::owner(&mut loaded, &home, session, sel, format).await {
+                Ok(outcome) => ExitCode::from(exit_code(outcome.status)),
+                Err(error) => fail(&error, jsonl),
             }
         }
         Cmd::Chat {
