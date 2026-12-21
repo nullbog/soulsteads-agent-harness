@@ -85,6 +85,8 @@ async fn chat_runs_several_turns_on_one_session_with_readable_progress() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("you> "), "{stderr}");
+    assert!(!stderr.contains("Chat commands"), "{stderr}");
     assert!(stdout.contains("first answer"), "{stdout}");
     assert!(stdout.contains("second answer"), "{stdout}");
     assert!(stderr.contains("[tool] edit_file a.txt"), "{stderr}");
