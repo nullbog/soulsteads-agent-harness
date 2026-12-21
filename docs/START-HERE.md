@@ -93,7 +93,9 @@ soulsteads-harness --config "$demo/agent.toml" --home "$demo/state" \
 
 The default JSONL output includes the session ID, tool outcomes, and terminal
 status. Use `run --format text` for a plain final answer or `chat` for an
-interactive session with terminal approval prompts. See the [annotated example
+interactive session with terminal approval prompts. In chat, use `/help` to
+find commands, `/status` to check your model, workspace, session and last turn,
+and `/stop` or Ctrl-C to cancel an active turn. See the [annotated example
 config](../examples/agent.example.toml) for optional grants and limits.
 
 ## Inspect and recover

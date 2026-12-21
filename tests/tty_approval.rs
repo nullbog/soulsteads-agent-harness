@@ -130,6 +130,16 @@ fn spawn_chat_with_input(
     home: &std::path::Path,
     terminal_stdin: bool,
 ) -> Child {
+    spawn_chat_with_terminal(pty, cfg, home, terminal_stdin, false)
+}
+
+fn spawn_chat_with_terminal(
+    pty: &Pty,
+    cfg: &std::path::Path,
+    home: &std::path::Path,
+    terminal_stdin: bool,
+    terminal_stderr: bool,
+) -> Child {
     let slave = std::ffi::CString::new(pty.slave_path.clone()).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
     c.arg("--config")
@@ -150,6 +160,9 @@ fn spawn_chat_with_input(
             }
             libc::ioctl(fd, libc::TIOCSCTTY as _, 0);
             if terminal_stdin && libc::dup2(fd, libc::STDIN_FILENO) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if terminal_stderr && libc::dup2(fd, libc::STDERR_FILENO) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -180,6 +193,31 @@ fn finish(mut child: Child, secs: u64) -> (Option<i32>, String) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_terminal_has_a_compact_welcome_and_local_status() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(text_body("first answer"))]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let pty = open_pty();
+    let child = spawn_chat_with_terminal(&pty, &s.config_path(), &s.home(), true, true);
+    assert!(pty.wait_for("you> ", 10));
+    let welcome = String::from_utf8_lossy(&pty.text()).into_owned();
+    assert!(welcome.contains("Agent Harness"), "{welcome}");
+    assert!(welcome.contains("/help for commands"), "{welcome}");
+    assert!(!welcome.contains("/ack <attempt_id>"), "{welcome}");
+
+    pty.type_bytes(b"/status\n");
+    assert!(pty.wait_for("Last turn: (none in this chat)", 10));
+    pty.type_bytes(b"/help\n");
+    assert!(pty.wait_for("End a line with a backslash", 10));
+    assert!(srv.requests.lock().unwrap().is_empty());
+    pty.type_bytes(b"hello\n/status\n");
+    assert!(pty.wait_for("Last turn: completed", 10));
+    pty.type_bytes(b"/exit\n");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
 }
 
 fn setup_cmd<'a>(d: &'a std::path::Path, url: &'a str) -> Setup<'a> {

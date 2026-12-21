@@ -330,7 +330,7 @@ enum Cmd {
     /// turn of the same session (new, or `--session` to continue). Tool
     /// progress on stderr, answers on stdout; `ask` tools are approved at the
     /// terminal (`/dev/tty`). Ctrl-C cancels the current turn; at the prompt it
-    /// exits. Commands: /help /session /retry /compact /skill <name> <task> /ack <attempt_id> /stop /exit.
+    /// exits. Commands: /help /status /session /retry /compact /skill <name> <task> /ack <attempt_id> /stop /exit.
     Chat {
         #[arg(long)]
         session: Option<String>,
@@ -2730,7 +2730,20 @@ async fn prepare(
     }
 }
 
-const CHAT_HELP: &str = "commands: /help  /session (print the session id)  /retry (reattach to this session's receipt-backed Workboard goal)  /compact (summarize older history)  /skill <name> <task> (use a configured skill for one turn)  /ack <attempt_id> (acknowledge an interrupted tool attempt for the next turn; it is recorded as uncertain, never replayed)  /stop (cancel active work)  /exit\n/stop or Ctrl-C cancels the running turn or compaction; Ctrl-C at the prompt exits (130). SIGTERM cancels active work and exits (143) without starting another turn. A line ending in \\ continues on the next line.";
+const CHAT_HELP: &str = r"Chat commands
+
+  /status               Show the model, workspace, session and last turn
+  /session              Print the session ID
+  /compact              Summarize older context
+  /skill <name> <task>   Use a configured skill for one turn
+  /retry                Reattach to this session's Workboard goal
+  /ack <attempt_id>     Acknowledge an uncertain tool attempt without replaying it
+  /help                 Show this guide
+  /exit                 Leave chat
+
+During a turn or compaction, /stop or Ctrl-C cancels the work.
+At the prompt, Ctrl-C exits (130). SIGTERM cancels work and exits (143).
+End a line with a backslash to continue on the next line.";
 
 #[allow(clippy::too_many_arguments)]
 async fn chat(
@@ -2830,30 +2843,44 @@ async fn chat(
         (Err(e), None) => return fail(&e, false),
     };
     let caps = engine.provider.capabilities();
-    let banner = format!(
-        "soulsteads-harness chat: agent={} provider={} model={} workspace={} tools={:?}\n{}",
-        loaded.config.agent.id,
-        caps.provider,
-        caps.model,
+    // Keep the human prompt off redirected stderr and preserve plain logs
+    // for piped sessions, even when the other descriptor is a terminal.
+    // SAFETY: isatty on standard descriptors.
+    let interactive = unsafe { libc::isatty(0) == 1 && libc::isatty(2) == 1 };
+    let workspace = terminal_safe(
         engine.grants.workspace.as_deref().unwrap_or("(none)"),
-        engine.policy.granted_tools,
-        CHAT_HELP
+        false,
     );
+    let agent = terminal_safe(&loaded.config.agent.id, false);
+    let provider = terminal_safe(caps.provider, false);
+    let model = terminal_safe(&caps.model, false);
+    let banner = if interactive {
+        format!(
+            "Agent Harness · {agent} · {provider} / {model}\n  Workspace: {workspace}\n  /help for commands · /status for session details"
+        )
+    } else {
+        format!(
+            "soulsteads-harness chat: agent={agent} provider={} model={} workspace={workspace} tools={:?}",
+            caps.provider, caps.model, engine.policy.granted_tools
+        )
+    };
     eprintln!("{}", terminal_safe(&banner, true));
     if let Some(s) = &session {
-        eprintln!("continuing session {s}");
+        eprintln!("continuing session {}", terminal_safe(s, false));
     }
     let mut last_status = RunStatus::Completed;
+    // The process exit status also reflects invalid local commands and retry
+    // outcomes. Do not present either as the result of a submitted chat turn.
+    let mut last_turn: Option<RunStatus> = None;
     let mut ack: Vec<String> = vec![];
-    // Prompt only for a human at a terminal; piped input gets clean logs.
-    // SAFETY: isatty on a standard descriptor.
-    let interactive = unsafe { libc::isatty(0) } == 1;
     loop {
         if ctl.lock().unwrap().terminating.is_some() {
             break;
         }
         if interactive {
-            eprint!("> ");
+            use std::io::Write as _;
+            eprint!("you> ");
+            let _ = std::io::stderr().flush();
         }
         let line = tokio::select! {
             r = input.next() => match r {
@@ -2879,6 +2906,18 @@ async fn chat(
             "/exit" | "/quit" => break,
             "/help" => {
                 eprintln!("{CHAT_HELP}");
+                continue;
+            }
+            "/status" => {
+                if !arguments.is_empty() {
+                    eprintln!("usage: /status");
+                    continue;
+                }
+                let id = terminal_safe(session.as_deref().unwrap_or("(not started)"), false);
+                let status = last_turn.map_or("(none in this chat)", RunStatus::as_str);
+                eprintln!(
+                    "Chat status\n  Agent: {agent}\n  Model: {model} ({provider})\n  Workspace: {workspace}\n  Session: {id}\n  Last turn: {status}"
+                );
                 continue;
             }
             "/session" => {
@@ -3060,6 +3099,7 @@ async fn chat(
             Ok(o) => {
                 session = Some(o.session_id);
                 last_status = o.status;
+                last_turn = Some(o.status);
                 ack.clear();
                 // A recorded change is decided once per chat.
                 allow_instruction_change = false;
@@ -3080,6 +3120,7 @@ async fn chat(
                     );
                 }
                 last_status = RunStatus::Failed;
+                last_turn = Some(RunStatus::Failed);
             }
         }
     }
