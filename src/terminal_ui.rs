@@ -54,6 +54,7 @@ struct State {
     session: String,
     dirty: bool,
     activity: Option<usize>,
+    activity_expanded: bool,
     reveal_activity: bool,
     saved_summary: Option<String>,
     recall: Option<usize>,
@@ -74,7 +75,6 @@ struct Turn {
     status: String,
     started: Option<std::time::Instant>,
     elapsed: Option<std::time::Duration>,
-    expanded: bool,
 }
 struct Tool {
     id: String,
@@ -168,6 +168,7 @@ impl View {
             session: String::new(),
             dirty: true,
             activity: None,
+            activity_expanded: false,
             reveal_activity: false,
             saved_summary: None,
             recall: None,
@@ -260,6 +261,7 @@ impl View {
         s.notices.clear();
         s.scroll = 0;
         s.activity = None;
+        s.activity_expanded = false;
         s.current = Some(Turn {
             user: safe(text, 4096, true),
             recall_user: recall_text(text),
@@ -352,15 +354,7 @@ impl View {
             KeyEvent::Key(k) if k.kind != KeyEventKind::Release => {
                 match k.code {
                     _ if interrupt(k) => interrupt_process(),
-                    KeyCode::F(2) => {
-                        if let Some(i) = s.selected_activity() {
-                            s.activity = Some(i);
-                            if let Some(t) = s.turn_mut(i) {
-                                t.expanded = !t.expanded;
-                            }
-                            s.reveal_activity = true;
-                        }
-                    }
+                    KeyCode::F(2) => s.toggle_activity(),
                     KeyCode::F(3) => s.move_activity(false),
                     KeyCode::F(4) => s.move_activity(true),
                     KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -506,12 +500,16 @@ impl State {
         })
     }
 
-    fn turn_mut(&mut self, i: usize) -> Option<&mut Turn> {
-        if i == self.past.len() {
-            self.current.as_mut()
-        } else {
-            self.past.get_mut(i)
+    fn toggle_activity(&mut self) {
+        if let Some(i) = self.selected_activity() {
+            self.activity = Some(i);
+            self.activity_expanded = !self.activity_expanded;
+            self.reveal_activity = true;
         }
+    }
+
+    fn expanded_activity(&self) -> Option<usize> {
+        self.selected_activity().filter(|_| self.activity_expanded)
     }
 
     fn move_activity(&mut self, forward: bool) {
@@ -526,12 +524,16 @@ impl State {
             .filter(|(_, t)| t.tool_total > 0)
             .map(|(i, _)| i)
             .collect();
-        self.activity = if forward {
+        let next = if forward {
             choices.into_iter().find(|j| *j > i)
         } else {
             choices.into_iter().rev().find(|j| *j < i)
         }
-        .or(Some(i));
+        .unwrap_or(i);
+        self.activity = Some(next);
+        if next != i {
+            self.activity_expanded = false;
+        }
         self.reveal_activity = true;
     }
 
@@ -562,6 +564,7 @@ impl State {
 
     fn draw(&mut self) -> io::Result<()> {
         let selected = self.selected_activity();
+        let expanded = self.expanded_activity();
         let commands = self.commands();
         let suggestion = commands.get(self.command_choice.min(commands.len().saturating_sub(1)));
         let Some(screen) = self.screen.as_mut() else {
@@ -649,7 +652,8 @@ impl State {
                 );
                 lines.push(Line::default());
                 if t.tool_total > 0 {
-                    let chevron = if t.expanded { "▾" } else { "▸" };
+                    let is_expanded = expanded == Some(i);
+                    let chevron = if is_expanded { "▾" } else { "▸" };
                     let is_selected = selected == Some(i);
                     if is_selected {
                         activity_line = Some(lines.len());
@@ -661,7 +665,7 @@ impl State {
                         if is_selected { " · F2" } else { "" },
                     );
                     lines.push(styled(title, if is_selected { TEAL } else { MUTED }));
-                    if t.expanded {
+                    if is_expanded {
                         lines.extend(t.tools.iter().map(|tool| {
                             let time = duration_label(
                                 tool.elapsed.or_else(|| tool.started.map(|a| a.elapsed())),
@@ -921,5 +925,35 @@ impl Approver for View {
             },
             Some(false) => deny("declined on the terminal".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn only_selected_turn_can_have_details_open() {
+        let view = View::new();
+        let mut state = view.0.lock().unwrap();
+        for tool_total in [1, 0, 2] {
+            state.past.push_back(Turn { tool_total, ..Turn::default() });
+        }
+        assert_eq!(state.selected_activity(), Some(2));
+        state.toggle_activity();
+        assert_eq!(state.expanded_activity(), Some(2));
+        state.move_activity(false);
+        assert_eq!(state.selected_activity(), Some(0));
+        assert_eq!(state.expanded_activity(), None);
+        state.toggle_activity();
+        assert_eq!(state.expanded_activity(), Some(0));
+        state.move_activity(true);
+        assert_eq!(state.selected_activity(), Some(2));
+        assert_eq!(state.expanded_activity(), None);
+        state.toggle_activity();
+        state.move_activity(true);
+        assert_eq!(state.expanded_activity(), Some(2));
+        state.toggle_activity();
+        assert_eq!(state.expanded_activity(), None);
     }
 }
