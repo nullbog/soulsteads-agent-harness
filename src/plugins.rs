@@ -82,6 +82,7 @@ impl Manifest {
             skills: false,
             refresh_before_call: false,
             defer_tools,
+            tasks: false,
             source: Default::default(),
             require_single_link: false,
         }

@@ -824,10 +824,11 @@ impl Shared {
                 default_approval: crate::policy::ApprovalMode::Ask,
                 tools: Default::default(),
                 // ACP servers can supply arbitrary commands; remote skill
-                // discovery is operator-configured only in this milestone.
+                // and foreground Tasks are limited to operator-configured servers.
                 skills: false,
                 refresh_before_call: false,
                 defer_tools: None,
+                tasks: false,
                 source: McpSource::AcpClient,
                 require_single_link: false, // set by effective_mcp_configs
             };

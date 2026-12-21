@@ -854,6 +854,10 @@ pub struct McpServerConfig {
     pub refresh_before_call: bool,
     /// Offer schemas on demand. An explicit false opts into eager exposure.
     pub defer_tools: Option<bool>,
+    /// Opt an operator-managed stdio server into foreground MCP Tasks.
+    /// Requires modern negotiation, and task state never persists.
+    #[serde(default)]
+    pub tasks: bool,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -895,6 +899,13 @@ impl McpServerConfig {
             {
                 return Err(bad("OAuth slot requires operator HTTPS with a pinned CA and exactly one explicit tool grant; static auth, default grants and remote skills are excluded".into()));
             }
+        }
+        if self.tasks
+            && (self.source != McpSource::Operator || self.transport != McpTransport::Stdio)
+        {
+            return Err(bad(
+                "tasks requires an operator-configured stdio MCP server".into(),
+            ));
         }
         match self.transport {
             McpTransport::Stdio => {
@@ -997,6 +1008,9 @@ impl McpServerConfig {
         }
         if self.refresh_before_call {
             canon["refresh_before_call"] = serde_json::json!(true);
+        }
+        if self.tasks {
+            canon["tasks"] = serde_json::json!(true);
         }
         // Only present when set, so identities of existing sessions are unchanged.
         // The path (not the file's contents) is what is pinned.
