@@ -277,7 +277,10 @@ impl View {
                         if k.modifiers
                             .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
                     {
-                        s.editor.insert_newline();
+                        let len = s.editor.lines().iter().map(|l| l.len() + 1).sum::<usize>();
+                        if len < MAX_TEXT {
+                            s.editor.insert_newline();
+                        }
                     }
                     KeyCode::Enter => {
                         let text = s.editor.lines().join("\n");

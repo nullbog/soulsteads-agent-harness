@@ -3091,10 +3091,16 @@ async fn chat(
             continue;
         }
         if let Some(id) = retry {
+            if let Some(ui) = &view {
+                ui.begin_turn("/retry");
+            }
             notice!("[retry] checking the current Workboard goal");
             let work = engine.retry_goal_review(id, tok.clone());
             let result = input.during(work, &tok).await;
             ctl.lock().unwrap().current = None;
+            if let Some(ui) = &view {
+                ui.end_turn(result.as_ref().map_or("Failed", |o| o.status.as_str()));
+            }
             match result {
                 Ok(outcome) => {
                     last_status = outcome.status;
