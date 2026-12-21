@@ -98,6 +98,14 @@ find commands, `/status` to check your model, workspace, session and last turn,
 and `/stop` or Ctrl-C to cancel an active turn. See the [annotated example
 config](../examples/agent.example.toml) for optional grants and limits.
 
+## Try the full-screen terminal UI
+
+Use `chat --tui` in a terminal to get the conversation above a fixed multiline
+composer. Press Enter to send, Alt+Enter for a newline, F2 to expand tool
+activity, and Page Up or Page Down to scroll. The timeline shows tool names and
+status, not their output. Approval prompts show complete arguments and ask
+for a fresh, one-time decision. Plain `chat` and scripted output are unchanged.
+
 ## Inspect and recover
 
 After a cancellation or process exit, list sessions and inspect one before

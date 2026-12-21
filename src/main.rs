@@ -23,6 +23,7 @@ use soulsteads_harness::{
     RunRequest, RunStatus,
 };
 mod chat_input;
+mod terminal_ui;
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -332,6 +333,9 @@ enum Cmd {
     /// terminal (`/dev/tty`). Ctrl-C cancels the current turn; at the prompt it
     /// exits. Commands: /help /status /session /retry /compact /skill <name> <task> /ack <attempt_id> /stop /exit.
     Chat {
+        /// Open the full-screen terminal interface (requires an interactive terminal).
+        #[arg(long)]
+        tui: bool,
         #[arg(long)]
         session: Option<String>,
         /// Approve every `ask` tool without prompting.
@@ -1472,6 +1476,7 @@ async fn main() -> ExitCode {
             }
         }
         Cmd::Chat {
+            tui,
             session,
             approve_ask,
             allow_instruction_change,
@@ -1483,6 +1488,7 @@ async fn main() -> ExitCode {
                 home,
                 sel,
                 session,
+                tui,
                 approve_ask,
                 allow_instruction_change,
                 allow_grants_change,
@@ -2751,14 +2757,31 @@ async fn chat(
     home: PathBuf,
     sel: Selection,
     mut session: Option<String>,
+    tui: bool,
     approve_ask: bool,
     mut allow_instruction_change: bool,
     mut allow_grants_change: bool,
 ) -> ExitCode {
+    if tui && !terminal_ui::View::supported() {
+        return fail(
+            &HarnessError::Io(
+                "chat --tui needs an interactive terminal; use chat without --tui for pipes".into(),
+            ),
+            false,
+        );
+    }
+    let view = tui.then(terminal_ui::View::new);
+    macro_rules! notice {
+        ($($arg:tt)*) => {
+            if let Some(ui) = &view { ui.notice(format!($($arg)*)); } else { eprintln!($($arg)*); }
+        };
+    }
     let input_gate: chat_input::InputGate = Arc::default();
-    let mut input = chat_input::ChatInput::new(input_gate.clone());
+    let mut input = chat_input::ChatInput::new(input_gate.clone(), view.clone());
     let approver: Arc<dyn Approver> = if approve_ask {
         Arc::new(ApproveAll)
+    } else if let Some(ui) = &view {
+        ui.clone()
     } else {
         TtyApprover::with_chat_input_gate(input_gate)
     };
@@ -2790,6 +2813,7 @@ async fn chat(
     let ctl: Arc<std::sync::Mutex<ChatCtl>> = Arc::default();
     let wake = CancellationToken::new();
     let (ctl2, wake2, setup2) = (ctl.clone(), wake.clone(), setup_cancel.clone());
+    let signal_view = view.clone();
     tokio::spawn(async move {
         loop {
             let is_term = tokio::select! {
@@ -2802,14 +2826,22 @@ async fn chat(
             }
             match (&c.current, is_term) {
                 (Some(tok), false) => {
-                    eprintln!("\n[cancelling the current turn]");
+                    if let Some(ui) = &signal_view {
+                        ui.notice("Cancelling the current turn".into());
+                    } else {
+                        eprintln!("\n[cancelling the current turn]");
+                    }
                     tok.cancel();
                 }
                 (cur, _) => {
                     if let Some(tok) = cur {
-                        eprintln!("\n[terminating: cancelling the current turn]");
+                        if let Some(ui) = &signal_view {
+                            ui.notice("Terminating: cancelling the current turn".into());
+                        } else {
+                            eprintln!("\n[terminating: cancelling the current turn]");
+                        }
                         tok.cancel();
-                    } else {
+                    } else if signal_view.is_none() {
                         eprintln!();
                     }
                     c.terminating = Some(if is_term { 143 } else { 130 });
@@ -2819,11 +2851,16 @@ async fn chat(
             }
         }
     });
+    let sink: Arc<dyn EventSink> = if let Some(ui) = &view {
+        ui.clone()
+    } else {
+        Arc::new(TextSink::default())
+    };
     let prepared = prepare(
         &mut loaded,
         &home,
         &sel,
-        Arc::new(TextSink::default()),
+        sink,
         Some(approver),
         &setup_cancel,
     )
@@ -2864,9 +2901,25 @@ async fn chat(
             caps.provider, caps.model, engine.policy.granted_tools
         )
     };
-    eprintln!("{}", terminal_safe(&banner, true));
-    if let Some(s) = &session {
-        eprintln!("continuing session {}", terminal_safe(s, false));
+    if let Some(ui) = &view {
+        if let Err(e) = ui.open(
+            &format!("{agent} · {model}"),
+            &workspace,
+            session.as_deref(),
+        ) {
+            if let Some(h) = &host {
+                shutdown_bounded(h).await;
+            }
+            return fail(
+                &HarnessError::Io(format!("cannot open terminal UI: {e}")),
+                false,
+            );
+        }
+    } else {
+        eprintln!("{}", terminal_safe(&banner, true));
+        if let Some(s) = &session {
+            eprintln!("continuing session {}", terminal_safe(s, false));
+        }
     }
     let mut last_status = RunStatus::Completed;
     // The process exit status also reflects invalid local commands and retry
@@ -2877,7 +2930,7 @@ async fn chat(
         if ctl.lock().unwrap().terminating.is_some() {
             break;
         }
-        if interactive {
+        if interactive && view.is_none() {
             use std::io::Write as _;
             eprint!("you> ");
             let _ = std::io::stderr().flush();
@@ -2887,7 +2940,7 @@ async fn chat(
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(error) => {
-                    eprintln!("[input] {}", terminal_safe(&error.to_string(), false));
+                    notice!("[input] {}", terminal_safe(&error.to_string(), false));
                     last_status = RunStatus::Failed;
                     break;
                 }
@@ -2905,48 +2958,48 @@ async fn chat(
         let compact = match command {
             "/exit" | "/quit" => break,
             "/help" => {
-                eprintln!("{CHAT_HELP}");
+                notice!("{CHAT_HELP}");
                 continue;
             }
             "/status" => {
                 if !arguments.is_empty() {
-                    eprintln!("usage: /status");
+                    notice!("usage: /status");
                     continue;
                 }
                 let id = terminal_safe(session.as_deref().unwrap_or("(not started)"), false);
                 let status = last_turn.map_or("(none in this chat)", RunStatus::as_str);
-                eprintln!(
+                notice!(
                     "Chat status\n  Agent: {agent}\n  Model: {model} ({provider})\n  Workspace: {workspace}\n  Session: {id}\n  Last turn: {status}"
                 );
                 continue;
             }
             "/session" => {
-                eprintln!("session: {}", session.as_deref().unwrap_or("(none yet)"));
+                notice!("session: {}", session.as_deref().unwrap_or("(none yet)"));
                 continue;
             }
             "/stop" => {
                 if t == "/stop" {
-                    eprintln!("[stop] no turn is running");
+                    notice!("[stop] no turn is running");
                 } else {
-                    eprintln!("usage: /stop");
+                    notice!("usage: /stop");
                 }
                 continue;
             }
             "/retry" => {
                 if !arguments.is_empty() {
-                    eprintln!("usage: /retry (uses the current session)");
+                    notice!("usage: /retry (uses the current session)");
                     last_status = RunStatus::Failed;
                     continue;
                 }
                 let Some(id) = &session else {
-                    eprintln!(
+                    notice!(
                         "[retry] no current session. Open the original session with chat --session SESSION."
                     );
                     last_status = RunStatus::Failed;
                     continue;
                 };
                 if approve_ask {
-                    eprintln!(
+                    notice!(
                         "[retry] reopen chat without --approve-ask to keep the original approval checks."
                     );
                     last_status = RunStatus::Failed;
@@ -2957,11 +3010,11 @@ async fn chat(
             }
             "/compact" => {
                 if t != "/compact" {
-                    eprintln!("usage: /compact");
+                    notice!("usage: /compact");
                     continue;
                 }
                 if session.is_none() {
-                    eprintln!("[context] no session yet; run a turn first");
+                    notice!("[context] no session yet; run a turn first");
                     continue;
                 }
                 true
@@ -2969,9 +3022,9 @@ async fn chat(
             "/ack" => {
                 let ids: Vec<String> = t.split_whitespace().skip(1).map(str::to_string).collect();
                 if ids.is_empty() {
-                    eprintln!("usage: /ack <attempt_id> ... (see `show <session>`)");
+                    notice!("usage: /ack <attempt_id> ... (see `show <session>`)");
                 } else {
-                    eprintln!(
+                    notice!(
                         "will acknowledge {} on the next turn",
                         terminal_safe(&format!("{ids:?}"), false)
                     );
@@ -2982,7 +3035,7 @@ async fn chat(
             "/skill" => {
                 let Some((name, prompt)) = arguments.trim_start().split_once(char::is_whitespace)
                 else {
-                    eprintln!("usage: /skill <name> <task>");
+                    notice!("usage: /skill <name> <task>");
                     last_status = RunStatus::Failed;
                     continue;
                 };
@@ -2991,7 +3044,7 @@ async fn chat(
                 false
             }
             c if c.starts_with('/') => {
-                eprintln!("unknown command {}; {CHAT_HELP}", terminal_safe(c, false));
+                notice!("unknown command {}; {CHAT_HELP}", terminal_safe(c, false));
                 continue;
             }
             _ => false,
@@ -3007,7 +3060,7 @@ async fn chat(
             c.current = Some(tok.clone());
         }
         if compact {
-            eprintln!("[context] compacting older history");
+            notice!("[context] compacting older history");
             // Use the same manual checkpoint operation as `context compact`.
             // Neither pending acknowledgements nor permission to change session
             // pins are consumed by chat commands; those belong to the next turn.
@@ -3024,12 +3077,12 @@ async fn chat(
             let result = input.during(work, &tok).await;
             ctl.lock().unwrap().current = None;
             match result {
-                Ok(s) => eprintln!(
+                Ok(s) => notice!(
                     "[context] compacted {} messages (checkpoint {}); no task completed",
                     s.covered_messages,
                     terminal_safe(&s.id, false),
                 ),
-                Err(e) => eprintln!(
+                Err(e) => notice!(
                     "[context] {}: {}",
                     e.code(),
                     terminal_safe(&e.to_string(), false)
@@ -3038,7 +3091,7 @@ async fn chat(
             continue;
         }
         if let Some(id) = retry {
-            eprintln!("[retry] checking the current Workboard goal");
+            notice!("[retry] checking the current Workboard goal");
             let work = engine.retry_goal_review(id, tok.clone());
             let result = input.during(work, &tok).await;
             ctl.lock().unwrap().current = None;
@@ -3047,7 +3100,7 @@ async fn chat(
                     last_status = outcome.status;
                     if outcome.run_id.is_empty() {
                         let reason = outcome.reason.as_deref().unwrap_or_default();
-                        eprintln!(
+                        notice!(
                             "[retry] {}: {}",
                             last_status.as_str(),
                             terminal_safe(reason, false)
@@ -3058,13 +3111,13 @@ async fn chat(
                             .as_ref()
                             .and_then(soulsteads_harness::goal::GoalConfig::workboard)
                         {
-                            eprintln!("{}", goal.operator_context(reason).1);
+                            notice!("{}", goal.operator_context(reason).1);
                         }
                     }
                 }
                 Err(e) => {
                     last_status = RunStatus::Failed;
-                    eprintln!(
+                    notice!(
                         "[retry] {}: {}",
                         e.code(),
                         terminal_safe(&e.to_string(), false)
@@ -3085,9 +3138,12 @@ async fn chat(
             allow_instruction_change,
             allow_grants_change,
         };
+        if let Some(ui) = &view {
+            ui.begin_turn(task);
+        }
         let turn = async {
             if let Some(name) = skill {
-                eprintln!("[skill] requested {}", terminal_safe(name, false));
+                notice!("[skill] requested {}", terminal_safe(name, false));
                 engine.run_with_skill(request, name, tok.clone()).await
             } else {
                 engine.run(request, tok.clone()).await
@@ -3095,6 +3151,9 @@ async fn chat(
         };
         let r = input.during(turn, &tok).await;
         ctl.lock().unwrap().current = None;
+        if let Some(ui) = &view {
+            ui.end_turn(r.as_ref().map_or("Failed", |o| o.status.as_str()));
+        }
         match r {
             Ok(o) => {
                 session = Some(o.session_id);
@@ -3108,13 +3167,13 @@ async fn chat(
                 }
             }
             Err(e) => {
-                eprintln!(
+                notice!(
                     "[error] {}: {}",
                     e.code(),
                     terminal_safe(&e.to_string(), false)
                 );
                 if let HarnessError::InterruptedEffect(ids) = &e {
-                    eprintln!(
+                    notice!(
                         "inspect the real state, then `/ack {}` to continue (the attempt is recorded as uncertain and NOT replayed)",
                         ids.join(" ")
                     );
@@ -3123,6 +3182,9 @@ async fn chat(
                 last_turn = Some(RunStatus::Failed);
             }
         }
+    }
+    if let Some(ui) = &view {
+        ui.close();
     }
     // Owned shutdown on every exit path (end of input, /exit, SIGTERM,
     // Ctrl-C at the prompt), bounded so a stuck server cannot hold the exit.

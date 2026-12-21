@@ -140,6 +140,17 @@ fn spawn_chat_with_terminal(
     terminal_stdin: bool,
     terminal_stderr: bool,
 ) -> Child {
+    spawn_terminal(pty, cfg, home, terminal_stdin, terminal_stderr, false)
+}
+
+fn spawn_terminal(
+    pty: &Pty,
+    cfg: &std::path::Path,
+    home: &std::path::Path,
+    terminal_stdin: bool,
+    terminal_stderr: bool,
+    tui: bool,
+) -> Child {
     let slave = std::ffi::CString::new(pty.slave_path.clone()).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
     c.arg("--config")
@@ -150,6 +161,20 @@ fn spawn_chat_with_terminal(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if tui {
+        c.arg("--tui").env("TERM", "xterm-256color");
+        let size = libc::winsize {
+            ws_row: 28,
+            ws_col: 96,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: this is the size of our disposable PTY.
+        assert_eq!(
+            unsafe { libc::ioctl(pty.master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) },
+            0
+        );
+    }
     // SAFETY: setsid/open/ioctl are async-signal-safe.
     unsafe {
         c.pre_exec(move || {
@@ -163,6 +188,9 @@ fn spawn_chat_with_terminal(
                 return Err(std::io::Error::last_os_error());
             }
             if terminal_stderr && libc::dup2(fd, libc::STDERR_FILENO) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if tui && libc::dup2(fd, libc::STDOUT_FILENO) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -218,6 +246,99 @@ async fn chat_terminal_has_a_compact_welcome_and_local_status() {
     pty.type_bytes(b"/exit\n");
     assert_eq!(finish(child, 10).0, Some(0));
     assert_eq!(srv.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modern_chat_uses_real_terminal_and_expands_activity() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(calls_body(&[(
+            "read",
+            "read_file",
+            r#"{"path":"memo.txt"}"#,
+        )])),
+        ok(text_body("# Release notes\n\n**A clearer composer.**")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.tools = &["read_file"];
+    std::fs::write(
+        s.workspace().join("memo.txt"),
+        "SYNTHETIC_TOOL_OUTPUT_HIDDEN",
+    )
+    .unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &s.config_path(), &s.home(), true, true, true);
+    assert!(pty.wait_for("Compose", 10));
+    assert!(pty.wait_for("SOULSTEADS", 2));
+    pty.type_bytes(b"Draft release notes\r");
+    assert!(pty.wait_for("A clearer composer.", 10));
+    assert!(pty.wait_for("1 tool call", 2));
+    assert!(!String::from_utf8_lossy(&pty.text()).contains("read_file"));
+    pty.type_bytes(b"\x1bOQ");
+    assert!(pty.wait_for("read_file", 3));
+    assert!(!String::from_utf8_lossy(&pty.text()).contains("SYNTHETIC_TOOL_OUTPUT_HIDDEN"));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert!(pty.wait_for("\x1b[?1049l", 2));
+    assert_eq!(srv.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn modern_chat_requires_fresh_explicit_approval() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(calls_body(&[(
+            "write1",
+            "write_file",
+            r#"{"path":"denied.txt","content":"deny me"}"#,
+        )])),
+        ok(text_body("First request answered.")),
+        ok(calls_body(&[(
+            "write2",
+            "write_file",
+            r#"{"path":"zzzzzzzz.txt","content":"allow me"}"#,
+        )])),
+        ok(text_body("Second request answered.")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.tools = &["write_file"];
+    s.grants_extra = r#"approval = { write_file = "ask" }"#;
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &s.config_path(), &s.home(), true, true, true);
+    assert!(pty.wait_for("Compose", 10));
+    pty.type_bytes(b"First request\r");
+    assert!(pty.wait_for("denied.txt", 10));
+    std::thread::sleep(Duration::from_millis(100));
+    pty.type_bytes(b"\x1b[200~yes\x1b[201~\r");
+    wait_for_provider_calls(&srv, 2);
+    assert!(!s.workspace().join("denied.txt").exists());
+    pty.type_bytes(b"Second request\r");
+    assert!(pty.wait_for("zzzzzzzz", 10));
+    std::thread::sleep(Duration::from_millis(100));
+    pty.type_bytes(b"yes\r");
+    wait_for_provider_calls(&srv, 4);
+    assert_eq!(
+        std::fs::read_to_string(s.workspace().join("zzzzzzzz.txt")).unwrap(),
+        "allow me"
+    );
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+}
+
+fn wait_for_provider_calls(srv: &FakeServer, count: usize) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if srv.requests.lock().unwrap().len() >= count {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "expected {count} provider requests, saw {}",
+        srv.requests.lock().unwrap().len()
+    );
 }
 
 fn setup_cmd<'a>(d: &'a std::path::Path, url: &'a str) -> Setup<'a> {

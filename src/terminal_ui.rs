@@ -1,0 +1,631 @@
+//! Optional full-screen view of the existing chat engine. No tool output or
+//! arguments in the transcript; full arguments are displayed for approvals.
+use async_trait::async_trait;
+use crossterm::{
+    event::{self, Event as KeyEvent, KeyCode, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{
+    backend::CrosstermBackend,
+    layout::{Constraint, Layout},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Paragraph, Wrap},
+    Terminal,
+};
+use ratatui_textarea::TextArea;
+use soulsteads_harness::{
+    events::{Envelope, Event, EventSink},
+    interactive::{approval_details, terminal_safe},
+    policy::{ApprovalDecision, ApprovalRequest, Approver},
+};
+use std::{
+    collections::VecDeque,
+    io::{self, IsTerminal, Stderr},
+    sync::{Arc, Mutex},
+};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+mod markdown;
+
+const INK: Color = Color::Rgb(221, 229, 238);
+const MUTED: Color = Color::Rgb(150, 167, 188);
+const TEAL: Color = Color::Rgb(108, 225, 196);
+const AMBER: Color = Color::Rgb(248, 201, 111);
+const EDGE: Color = Color::Rgb(100, 137, 187);
+const MAX_TEXT: usize = 64 * 1024;
+const MAX_TURNS: usize = 24;
+const MAX_TOOLS: usize = 64;
+
+type Screen = Terminal<CrosstermBackend<Stderr>>;
+pub(crate) struct View(Mutex<State>);
+struct State {
+    screen: Option<Screen>,
+    editor: TextArea<'static>,
+    current: Option<Turn>,
+    past: VecDeque<Turn>,
+    notices: VecDeque<String>,
+    label: String,
+    workspace: String,
+    session: String,
+    dirty: bool,
+    expanded: bool,
+    scroll: u16,
+    approval: Option<Approval>,
+}
+#[derive(Default)]
+struct Turn {
+    user: String,
+    messages: Vec<String>,
+    delta: String,
+    tools: Vec<Tool>,
+    tool_total: usize,
+    status: String,
+    started: Option<std::time::Instant>,
+}
+struct Tool {
+    id: String,
+    name: String,
+    status: String,
+}
+struct Approval {
+    detail: String,
+    response: oneshot::Sender<bool>,
+    scroll: u16,
+    step: u16,
+    at_end: bool,
+    ready: bool,
+    typed: String,
+}
+
+fn editor() -> TextArea<'static> {
+    let mut e = TextArea::default();
+    e.set_block(block(" Compose ", EDGE));
+    e.set_cursor_line_style(Style::default());
+    e.set_style(Style::default().fg(INK));
+    e.set_placeholder_text("Message the agent…");
+    e
+}
+
+fn block(title: &str, color: Color) -> Block<'_> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(color))
+        .title(title)
+}
+
+fn safe(s: &str, max: usize, multiline: bool) -> String {
+    let end = s.floor_char_boundary(s.len().min(max));
+    let mut text = terminal_safe(&s[..end], multiline).replace('\t', "    ");
+    if end < s.len() {
+        text.push_str(" …");
+    }
+    text
+}
+
+fn styled(s: impl Into<String>, fg: Color) -> Line<'static> {
+    Line::from(Span::styled(s.into(), Style::default().fg(fg)))
+}
+
+impl View {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(State {
+            screen: None,
+            editor: editor(),
+            current: None,
+            past: VecDeque::new(),
+            notices: VecDeque::new(),
+            label: String::new(),
+            workspace: String::new(),
+            session: String::new(),
+            dirty: true,
+            expanded: false,
+            scroll: 0,
+            approval: None,
+        })))
+    }
+    pub(crate) fn supported() -> bool {
+        io::stdin().is_terminal()
+            && io::stdout().is_terminal()
+            && io::stderr().is_terminal()
+            && std::env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb")
+    }
+    pub(crate) fn open(
+        &self,
+        label: &str,
+        workspace: &str,
+        session: Option<&str>,
+    ) -> io::Result<()> {
+        let mut s = self.0.lock().unwrap();
+        s.label = safe(label, 200, false);
+        s.workspace = safe(workspace, 240, false);
+        s.session = session.map_or_else(String::new, |id| safe(id, 80, false));
+        terminal::enable_raw_mode()?;
+        let result = (|| {
+            execute!(
+                io::stderr(),
+                EnterAlternateScreen,
+                event::EnableBracketedPaste
+            )?;
+            s.screen = Some(Terminal::new(CrosstermBackend::new(io::stderr()))?);
+            Ok(())
+        })();
+        if result.is_err() {
+            restore();
+        }
+        result
+    }
+    pub(crate) fn close(&self) {
+        let mut s = self.0.lock().unwrap();
+        if s.screen.take().is_some() {
+            restore();
+        }
+    }
+    pub(crate) fn notice(&self, text: String) {
+        let mut s = self.0.lock().unwrap();
+        s.notices.push_back(safe(&text, 8192, true));
+        if s.notices.len() > 8 {
+            s.notices.pop_front();
+        }
+        s.dirty = true;
+    }
+    pub(crate) fn begin_turn(&self, text: &str) {
+        let mut s = self.0.lock().unwrap();
+        if let Some(t) = s.current.take() {
+            s.past.push_back(t);
+        }
+        if s.past.len() >= MAX_TURNS {
+            s.past.pop_front();
+        }
+        s.notices.clear();
+        s.scroll = 0;
+        s.current = Some(Turn {
+            user: safe(text, 4096, true),
+            status: "Working".into(),
+            started: Some(std::time::Instant::now()),
+            ..Turn::default()
+        });
+        s.dirty = true;
+    }
+    pub(crate) fn end_turn(&self, outcome: &str) {
+        let mut s = self.0.lock().unwrap();
+        if let Some(t) = s.current.as_mut() {
+            if t.started.take().is_some() {
+                t.status = outcome.to_owned();
+            }
+        }
+        s.dirty = true;
+    }
+    pub(crate) async fn next(&self) -> io::Result<Option<String>> {
+        loop {
+            if let Some(line) = self.tick()? {
+                return Ok(Some(line));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    fn tick(&self) -> io::Result<Option<String>> {
+        let mut s = self.0.lock().unwrap();
+        if s.dirty {
+            s.draw()?;
+        }
+        if !event::poll(std::time::Duration::ZERO)? {
+            return Ok(None);
+        }
+        let input = event::read()?;
+        s.dirty = true;
+        // Approval consumes its own keystrokes. Enter without a typed yes is a
+        // denial. Pasted input, including terminal bracketed paste, is ignored.
+        if let Some(a) = s.approval.as_mut() {
+            if let KeyEvent::Key(k) = input {
+                if k.kind == KeyEventKind::Release {
+                    return Ok(None);
+                }
+                if interrupt(k) {
+                    interrupt_process();
+                    return Ok(None);
+                }
+                if !a.ready {
+                    return Ok(None);
+                }
+                match k.code {
+                    KeyCode::Esc => {
+                        let a = s.approval.take().unwrap();
+                        let _ = a.response.send(false);
+                    }
+                    KeyCode::PageDown if !a.at_end => {
+                        a.scroll = a.scroll.saturating_add(a.step.max(1));
+                        a.typed.clear();
+                    }
+                    KeyCode::PageUp => {
+                        a.scroll = a.scroll.saturating_sub(a.step.max(1));
+                        a.typed.clear();
+                    }
+                    KeyCode::Backspace => {
+                        a.typed.pop();
+                    }
+                    KeyCode::Char(c)
+                        if a.at_end
+                            && c.is_ascii_alphabetic()
+                            && a.typed.len() < 3
+                            && k.modifiers.is_empty() =>
+                    {
+                        a.typed.push(c)
+                    }
+                    KeyCode::Enter => {
+                        let a = s.approval.take().unwrap();
+                        let _ = a.response.send(a.at_end && a.typed == "yes");
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(None);
+        }
+        match input {
+            KeyEvent::Key(k) if k.kind != KeyEventKind::Release => {
+                match k.code {
+                    _ if interrupt(k) => interrupt_process(),
+                    KeyCode::F(2) => {
+                        s.expanded = !s.expanded;
+                        s.scroll = 0;
+                    }
+                    KeyCode::PageUp => s.scroll = s.scroll.saturating_add(8),
+                    KeyCode::PageDown => s.scroll = s.scroll.saturating_sub(8),
+                    KeyCode::Enter
+                        if k.modifiers
+                            .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+                    {
+                        s.editor.insert_newline();
+                    }
+                    KeyCode::Enter => {
+                        let text = s.editor.lines().join("\n");
+                        s.editor = editor();
+                        return Ok(Some(text));
+                    }
+                    _ => {
+                        // Bound input memory before handing the key to the widget.
+                        let len = s.editor.lines().iter().map(|l| l.len() + 1).sum::<usize>();
+                        if len < MAX_TEXT || !matches!(k.code, KeyCode::Char(_) | KeyCode::Tab) {
+                            s.editor.input(k);
+                        }
+                    }
+                }
+            }
+            KeyEvent::Paste(text) if text.len() <= MAX_TEXT => {
+                let len = s.editor.lines().iter().map(|l| l.len() + 1).sum::<usize>();
+                if text.len() + len <= MAX_TEXT {
+                    s.editor.insert_str(safe(&text, MAX_TEXT, true));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        if let Ok(s) = self.0.get_mut() {
+            if s.screen.take().is_some() {
+                restore();
+            }
+        }
+    }
+}
+
+fn restore() {
+    let _ = execute!(
+        io::stderr(),
+        event::DisableBracketedPaste,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
+    let _ = terminal::disable_raw_mode();
+}
+
+fn interrupt(k: event::KeyEvent) -> bool {
+    k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)
+}
+fn interrupt_process() {
+    // SAFETY: signal the process's existing Tokio SIGINT handler.
+    unsafe {
+        libc::raise(libc::SIGINT);
+    }
+}
+
+impl State {
+    fn draw(&mut self) -> io::Result<()> {
+        let Some(screen) = self.screen.as_mut() else {
+            return Ok(());
+        };
+        self.dirty = false;
+        screen.draw(|frame| {
+            let area = frame.area();
+            if area.width < 28 || area.height < 10 {
+                frame.render_widget(Paragraph::new("Enlarge terminal · Ctrl-C to exit"), area);
+                if let Some(a) = self.approval.as_mut() {
+                    a.ready = false;
+                    a.at_end = false;
+                }
+                return;
+            }
+            let [header, body, composer, footer] = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Min(1),
+                Constraint::Length(5),
+                Constraint::Length(1),
+            ])
+            .areas(area);
+            let title = Line::from(vec![
+                Span::styled(
+                    "  SOULSTEADS  /  HARNESS",
+                    Style::default().fg(TEAL).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("   {}", self.label), Style::default().fg(INK)),
+            ]);
+            frame.render_widget(
+                Paragraph::new(vec![title, styled(format!("  {}", self.workspace), MUTED)]),
+                header,
+            );
+            if let Some(a) = self.approval.as_mut() {
+                let [details, hint] = Layout::vertical([Constraint::Min(1), Constraint::Length(4)])
+                    .areas(body.union(composer));
+                let p = Paragraph::new(a.detail.as_str())
+                    .wrap(Wrap { trim: false })
+                    .style(Style::default().fg(INK));
+                let height = details.height.saturating_sub(2);
+                let limit = (p
+                    .line_count(details.width.saturating_sub(2))
+                    .min(u16::MAX as usize) as u16)
+                    .saturating_sub(height);
+                a.scroll = a.scroll.min(limit);
+                a.step = height;
+                a.at_end = a.scroll == limit;
+                frame.render_widget(
+                    p.scroll((a.scroll, 0))
+                        .block(block(" Approval required ", AMBER)),
+                    details,
+                );
+                let prompt = if a.at_end {
+                    format!(
+                        "Type yes, then Enter to allow once. Enter alone denies.\n> {}",
+                        a.typed
+                    )
+                } else {
+                    "Page Down to review all arguments before approving.".into()
+                };
+                frame.render_widget(
+                    Paragraph::new(prompt)
+                        .wrap(Wrap { trim: false })
+                        .style(Style::default().fg(AMBER)),
+                    hint,
+                );
+                frame.render_widget(
+                    Paragraph::new("  Esc deny  ·  Ctrl-C cancel turn")
+                        .style(Style::default().fg(MUTED)),
+                    footer,
+                );
+                return;
+            }
+            let mut lines = Vec::new();
+            for t in self.past.iter().chain(self.current.iter()) {
+                lines.push(styled("  YOU", AMBER));
+                lines.extend(t.user.lines().map(|line| styled(format!("  {line}"), INK)));
+                lines.push(Line::default());
+                if t.tool_total > 0 {
+                    let chevron = if self.expanded { "▾" } else { "▸" };
+                    lines.push(styled(
+                        format!(
+                            "  {chevron} Activity · {} tool call{} · F2",
+                            t.tool_total,
+                            if t.tool_total == 1 { "" } else { "s" }
+                        ),
+                        TEAL,
+                    ));
+                    if self.expanded {
+                        lines.extend(
+                            t.tools.iter().map(|t| {
+                                styled(format!("    ├─ {}  ·  {}", t.name, t.status), MUTED)
+                            }),
+                        );
+                        if t.tool_total > t.tools.len() {
+                            lines.push(styled("    └─ More in the session journal", MUTED));
+                        }
+                    }
+                    lines.push(Line::default());
+                }
+                if !t.messages.is_empty() || !t.delta.is_empty() {
+                    lines.push(styled("  HARNESS", TEAL));
+                    for text in t
+                        .messages
+                        .iter()
+                        .map(String::as_str)
+                        .chain((!t.delta.is_empty()).then_some(t.delta.as_str()))
+                    {
+                        lines.extend(markdown::render(text));
+                    }
+                }
+                lines.push(styled(format!("  ── {} ──", t.status), MUTED));
+                lines.push(Line::default());
+            }
+            if lines.is_empty() {
+                lines.extend([
+                    Line::default(),
+                    styled("  Your session starts here.", INK),
+                    styled("  Ask a question or type /help for commands.", MUTED),
+                ]);
+            }
+            for text in &self.notices {
+                lines.extend(text.lines().map(|l| styled(format!("  {l}"), AMBER)));
+            }
+            let p = Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(Style::default().fg(INK));
+            let max = (p.line_count(body.width).min(u16::MAX as usize) as u16)
+                .saturating_sub(body.height);
+            self.scroll = self.scroll.min(max);
+            frame.render_widget(p.scroll((max - self.scroll, 0)), body);
+            frame.render_widget(&self.editor, composer);
+            let hints = "  Enter send · Alt+Enter newline · F2 activity · PgUp/PgDn scroll";
+            let footer_text = if !self.session.is_empty() && footer.width >= 96 {
+                format!(
+                    "{hints} · {}",
+                    self.session.chars().take(8).collect::<String>()
+                )
+            } else {
+                hints.into()
+            };
+            frame.render_widget(
+                Paragraph::new(footer_text).style(Style::default().fg(MUTED)),
+                footer,
+            );
+        })?;
+        if let Some(a) = self.approval.as_mut() {
+            if !a.ready {
+                // Drop any pending type-ahead on the transition to approval.
+                // Don't arm until the prior input queue is empty.
+                for _ in 0..64 {
+                    if !event::poll(std::time::Duration::ZERO)? {
+                        a.ready = true;
+                        break;
+                    }
+                    let e = event::read()?;
+                    if let KeyEvent::Key(k) = e {
+                        if interrupt(k) {
+                            interrupt_process();
+                        }
+                    }
+                }
+                if !a.ready {
+                    self.dirty = true;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl EventSink for View {
+    fn emit(&self, env: &Envelope) {
+        let mut s = self.0.lock().unwrap();
+        s.dirty = true;
+        if let Event::SessionStarted { .. } = &env.event {
+            s.session = safe(&env.session_id, 80, false);
+        }
+        let Some(t) = s.current.as_mut() else {
+            return;
+        };
+        match &env.event {
+            Event::ModelRequest { .. } => {
+                t.delta.clear();
+            }
+            Event::AssistantDelta { text } if t.delta.len() < MAX_TEXT => {
+                t.delta
+                    .push_str(&safe(text, MAX_TEXT - t.delta.len(), true));
+            }
+            Event::AssistantMessage { content } => {
+                t.delta.clear();
+                if let Some(text) = content.as_deref().filter(|text| !text.trim().is_empty()) {
+                    if t.messages.len() == 12 {
+                        t.messages.remove(0);
+                    }
+                    t.messages.push(safe(text, MAX_TEXT / 4, true));
+                }
+            }
+            Event::ToolProposed { call_id, name, .. } => {
+                t.tool_total += 1;
+                if t.tools.len() < MAX_TOOLS {
+                    t.tools.push(Tool {
+                        id: call_id.clone(),
+                        name: safe(name, 120, false),
+                        status: "proposed".into(),
+                    });
+                }
+            }
+            Event::ToolAttempt { call_id, .. } => t.tool(call_id, "running"),
+            Event::ToolResult {
+                call_id, status, ..
+            } => t.tool(call_id, status),
+            Event::ToolDenied { call_id, .. } => t.tool(call_id, "denied"),
+            Event::ToolInterrupted { call_id, .. } => {
+                t.tool(call_id, "interrupted · effect unknown")
+            }
+            Event::RunFinished {
+                status, final_text, ..
+            } => {
+                if let Some(text) = final_text {
+                    let text = safe(text, MAX_TEXT / 4, true);
+                    if t.messages.last() != Some(&text) {
+                        t.messages.push(text);
+                    }
+                }
+                t.delta.clear();
+                t.status = safe(status, 80, false);
+                if let Some(start) = t.started.take() {
+                    t.status
+                        .push_str(&format!(" · {:.1}s", start.elapsed().as_secs_f64()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Turn {
+    fn tool(&mut self, id: &str, status: &str) {
+        if let Some(tool) = self.tools.iter_mut().rev().find(|t| t.id == id) {
+            tool.status = safe(status, 100, false);
+        }
+    }
+}
+
+#[async_trait]
+impl Approver for View {
+    async fn approve(&self, req: &ApprovalRequest, cancel: &CancellationToken) -> ApprovalDecision {
+        let deny = |reason: String| ApprovalDecision::Deny {
+            source: "tty".into(),
+            reason,
+        };
+        let detail = match approval_details(req) {
+            Ok(x) => x,
+            Err(reason) => return deny(reason),
+        };
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut s = self.0.lock().unwrap();
+            if s.screen.is_none() || s.approval.is_some() {
+                return deny("interactive approval unavailable".into());
+            }
+            s.approval = Some(Approval {
+                detail: format!(
+                    "{}\nEffect: {}\n\nComplete arguments\n{}",
+                    safe(&req.tool, 200, false),
+                    safe(&req.effect.to_string(), 200, false),
+                    detail
+                ),
+                response: tx,
+                scroll: 0,
+                step: 1,
+                at_end: false,
+                ready: false,
+                typed: String::new(),
+            });
+            s.dirty = true;
+        }
+        let result = tokio::select! { biased; _ = cancel.cancelled() => None, r = rx => Some(r.unwrap_or(false)) };
+        let mut s = self.0.lock().unwrap();
+        s.approval = None;
+        s.dirty = true;
+        match result {
+            None => ApprovalDecision::Cancelled {
+                source: "tty".into(),
+            },
+            Some(true) => ApprovalDecision::Allow {
+                source: "tty".into(),
+            },
+            Some(false) => deny("declined on the terminal".into()),
+        }
+    }
+}

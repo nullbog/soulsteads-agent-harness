@@ -15,6 +15,7 @@ pub(crate) type InputGate = Arc<Mutex<()>>;
 
 pub(crate) struct ChatInput {
     gate: InputGate,
+    view: Option<Arc<crate::terminal_ui::View>>,
     line: Vec<u8>,
     continued: Vec<u8>,
     queued: VecDeque<String>,
@@ -22,9 +23,10 @@ pub(crate) struct ChatInput {
 }
 
 impl ChatInput {
-    pub(crate) fn new(gate: InputGate) -> Self {
+    pub(crate) fn new(gate: InputGate, view: Option<Arc<crate::terminal_ui::View>>) -> Self {
         Self {
             gate,
+            view,
             line: Vec::new(),
             continued: Vec::new(),
             queued: VecDeque::new(),
@@ -40,6 +42,9 @@ impl ChatInput {
     }
 
     async fn read_line(&mut self) -> io::Result<Option<String>> {
+        if let Some(ui) = &self.view {
+            return ui.next().await;
+        }
         loop {
             if self.eof {
                 return Ok(None);
@@ -107,6 +112,14 @@ impl ChatInput {
         Ok(None)
     }
 
+    fn notice(&self, text: String) {
+        if let Some(ui) = &self.view {
+            ui.notice(text);
+        } else {
+            eprintln!("{text}");
+        }
+    }
+
     /// Only the exact local command is acted on during work. Other lines
     /// remain in order for subsequent turns up to the type-ahead limit.
     /// Continue reading control input even when the queue is full; reject
@@ -125,7 +138,7 @@ impl ChatInput {
                 line = self.read_line(), if !self.eof => {
                     match line {
                         Ok(Some(line)) if line.trim() == "/stop" => {
-                            eprintln!("[cancelling the current turn]");
+                            self.notice("[cancelling the current turn]".into());
                             cancel.cancel();
                         }
                         Ok(Some(line)) if self.queued.len() < MAX_QUEUED_LINES => {
@@ -133,13 +146,13 @@ impl ChatInput {
                         }
                         Ok(Some(_)) => {
                             if !warned_full {
-                                eprintln!("[input queue full; additional lines are ignored this turn, but /stop still works]");
+                                self.notice("[input queue full; additional lines are ignored this turn, but /stop still works]".into());
                                 warned_full = true;
                             }
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            eprintln!("[input] {}", crate::terminal_safe(&error.to_string(), false));
+                            self.notice(format!("[input] {}", crate::terminal_safe(&error.to_string(), false)));
                             self.eof = true;
                         }
                     }
