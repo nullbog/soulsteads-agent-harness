@@ -300,6 +300,24 @@ async fn modern_chat_uses_real_terminal_and_expands_activity() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_retry_has_its_own_timeline_entry() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(text_body("Initial reply."))]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &s.config_path(), &s.home(), true, true, true);
+    assert!(pty.wait_for("Your session starts here.", 10));
+    pty.type_bytes(b"Initial prompt\r");
+    assert!(pty.wait_for("completed ·", 10));
+    pty.type_bytes(b"/retry\r");
+    assert!(pty.wait_for("requires a receipt-backed Workboard", 10));
+    assert!(pty.wait_for("Failed", 3));
+    pty.type_bytes(b"/exit\r");
+    assert!(finish(child, 10).0.is_some());
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn modern_chat_requires_fresh_explicit_approval() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![
@@ -396,6 +414,20 @@ async fn reopen_inspects_saved_turns_and_never_starts_work_until_submit() {
     assert!(pty.wait_for(&format!("\x1b]52;c;{encoded}\x1b\\"), 3));
     pty.type_bytes(b"/status\r");
     assert!(pty.wait_for("No turn started in this chat.", 3));
+    for (input, diagnostic) in [
+        ("/stats", "unknown command /stats"),
+        ("/status unexpected", "usage: /status"),
+        ("/retry unexpected", "uses the current session"),
+    ] {
+        pty.type_bytes(format!("{input}\r").as_bytes());
+        assert!(
+            pty.wait_for(diagnostic, 3),
+            "missing diagnostic for {input}"
+        );
+    }
+    pty.type_bytes(b"/compact unexpected\r/skill missing-task\r/ack attempt-1\r");
+    assert!(pty.wait_for(r#"["attempt-1"]"#, 3));
+    assert!(!String::from_utf8_lossy(&pty.text()).contains("Starting the runtime"));
     pty.type_bytes(b"/exit\r");
     assert_eq!(finish(child, 10).0, Some(0));
     assert_eq!(std::fs::read(&journal).unwrap(), before);

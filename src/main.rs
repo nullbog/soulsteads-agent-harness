@@ -2751,6 +2751,19 @@ During a turn or compaction, /stop or Ctrl-C cancels the work.
 At the prompt, Ctrl-C exits (130). SIGTERM cancels work and exits (143).
 End a line with a backslash to continue on the next line.";
 
+fn queue_chat_ack(arguments: &str, ack: &mut Vec<String>) -> String {
+    let ids: Vec<String> = arguments.split_whitespace().map(str::to_string).collect();
+    if ids.is_empty() {
+        return "usage: /ack <attempt_id> ... (see `show <session>`)".into();
+    }
+    let note = format!(
+        "will acknowledge {} on the next turn",
+        terminal_safe(&format!("{ids:?}"), false)
+    );
+    ack.extend(ids);
+    note
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn chat(
     mut loaded: soulsteads_harness::config::Loaded,
@@ -2851,6 +2864,7 @@ async fn chat(
             }
         }
     });
+    let mut ack: Vec<String> = vec![];
     // Opening a saved TUI is an inspect-only action. Don't initialize the
     // engine or start MCP transports until the operator actually submits work.
     if let (Some(ui), Some(id)) = (&view, &session) {
@@ -2877,21 +2891,65 @@ async fn chat(
                 }
                 r = input.next() => r,
             };
-            match next {
-                Ok(None) => { ui.close(); return ExitCode::SUCCESS; }
+            let line = match next {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    ui.close();
+                    return ExitCode::SUCCESS;
+                }
                 Err(e) => {
                     ui.close();
-                    return fail(&HarnessError::Io(format!("cannot read terminal input: {e}")), false);
+                    return fail(
+                        &HarnessError::Io(format!("cannot read terminal input: {e}")),
+                        false,
+                    );
                 }
-                Ok(Some(line)) => match line.trim() {
-                    "" => {}
-                    "/exit" | "/quit" => { ui.close(); return ExitCode::SUCCESS; }
-                    "/help" => ui.notice(format!("{CHAT_HELP}\nF2 toggles selected activity; F3/F4 choose a turn. Ctrl-P/Ctrl-N recall prompts.")),
-                    "/status" => ui.notice(format!("{summary}\nNo turn started in this chat.")),
-                    "/session" => ui.notice(format!("Session: {}", terminal_safe(id, false))),
-                    "/stop" => ui.notice("No turn is running in this chat.".into()),
-                    _ => { input.restore_next(line); break; }
-                },
+            };
+            let t = line.trim();
+            let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+            match command {
+                "" => {}
+                "/exit" | "/quit" => {
+                    ui.close();
+                    return ExitCode::SUCCESS;
+                }
+                "/help" => ui.notice(format!(
+                    "{CHAT_HELP}\nF2 toggles selected activity; F3/F4 choose a turn. Ctrl-P/Ctrl-N recall prompts."
+                )),
+                "/status" if arguments.is_empty() => {
+                    ui.notice(format!("{summary}\nNo turn started in this chat."));
+                }
+                "/status" => ui.notice("usage: /status".into()),
+                "/session" => ui.notice(format!("Session: {}", terminal_safe(id, false))),
+                "/stop" if arguments.is_empty() => {
+                    ui.notice("No turn is running in this chat.".into());
+                }
+                "/stop" => ui.notice("usage: /stop".into()),
+                "/ack" => ui.notice(queue_chat_ack(arguments, &mut ack)),
+                "/retry" if !arguments.is_empty() => {
+                    ui.notice("usage: /retry (uses the current session)".into());
+                }
+                "/retry" if approve_ask => {
+                    ui.notice(
+                        "[retry] reopen chat without --approve-ask to keep the original approval checks.".into()
+                    );
+                }
+                "/compact" if !arguments.is_empty() => ui.notice("usage: /compact".into()),
+                "/skill" if arguments.trim_start().split_once(char::is_whitespace).is_none() => {
+                    ui.notice("usage: /skill <name> <task>".into());
+                }
+                "/retry" | "/compact" | "/skill" => {
+                    input.restore_next(line);
+                    break;
+                }
+                c if c.starts_with('/') => ui.notice(format!(
+                    "unknown command {}; {CHAT_HELP}",
+                    terminal_safe(c, false)
+                )),
+                _ => {
+                    input.restore_next(line);
+                    break;
+                }
             }
         }
     }
@@ -2987,7 +3045,6 @@ async fn chat(
     // The process exit status also reflects invalid local commands and retry
     // outcomes. Do not present either as the result of a submitted chat turn.
     let mut last_turn: Option<RunStatus> = None;
-    let mut ack: Vec<String> = vec![];
     loop {
         if ctl.lock().unwrap().terminating.is_some() {
             break;
@@ -3082,16 +3139,7 @@ async fn chat(
                 true
             }
             "/ack" => {
-                let ids: Vec<String> = t.split_whitespace().skip(1).map(str::to_string).collect();
-                if ids.is_empty() {
-                    notice!("usage: /ack <attempt_id> ... (see `show <session>`)");
-                } else {
-                    notice!(
-                        "will acknowledge {} on the next turn",
-                        terminal_safe(&format!("{ids:?}"), false)
-                    );
-                    ack.extend(ids);
-                }
+                notice!("{}", queue_chat_ack(arguments, &mut ack));
                 continue;
             }
             "/skill" => {
@@ -3153,10 +3201,16 @@ async fn chat(
             continue;
         }
         if let Some(id) = retry {
+            if let Some(ui) = &view {
+                ui.begin_turn("/retry");
+            }
             notice!("[retry] checking the current Workboard goal");
             let work = engine.retry_goal_review(id, tok.clone());
             let result = input.during(work, &tok).await;
             ctl.lock().unwrap().current = None;
+            if let Some(ui) = &view {
+                ui.end_turn(result.as_ref().map_or("Failed", |o| o.status.as_str()));
+            }
             match result {
                 Ok(outcome) => {
                     last_status = outcome.status;
