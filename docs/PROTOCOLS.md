@@ -304,12 +304,14 @@ ordinary response history; the Harness cannot suppress that provider behavior.
 ### Tasks (foreground, non-interactive)
 
 Tasks are off by default. Set `tasks = true` only on a trusted operator-managed
-**stdio** `[[mcp_servers]]` entry. The Harness advertises the SEP-2663 extension
-only for that entry's initial modern negotiation; it never injects Tasks on the
+`[[mcp_servers]]` entry. The Harness advertises the SEP-2663 extension only for
+that entry's initial modern negotiation; it never injects Tasks on the
 2025-11-25 resolver fallback and requires the negotiated server declaration
-before polling. Streamable HTTP (including `Mcp-Name` routing) is intentionally
-not advertised for Tasks until its exact header/identity propagation is
-qualified.
+before polling. OAuth-qualified slots cannot enable Tasks. On Streamable HTTP,
+the existing transport starts each
+foreground `tools/call`, `tasks/get`, and best-effort `tasks/cancel` at the
+configured endpoint with the configured authorization and modern request
+metadata. `tasks/get` and `tasks/cancel` route through `Mcp-Name: <taskId>`.
 
 For one already-authorized `tools/call`, a task handle is kept only in memory
 and foreground-polled on the same peer until a terminal result or the existing
@@ -318,19 +320,20 @@ never exposed or journaled. Each poll must echo the original task ID before its
 interval, state, or terminal result is accepted. Completed results must decode
 as the original `tools/call` result before ordinary tool-result mapping. Failed
 or cancelled tasks are ordinary tool failures. Unexpected response types after
-dispatch on an opted-in connection keep the effect unknown. `input_required` never receives
-invented user/model input, requests best-effort `tasks/cancel`, and remains an
-unknown-effect attempt because an acknowledgement is intent, not proof the
-remote work stopped. A parent cancellation/deadline can drop the polling future
+dispatch on an opted-in connection keep the effect unknown. For `input_required`,
+Harness sends no input, requests best-effort `tasks/cancel`, and retains the
+unknown-effect attempt. Acknowledgement records only a request to stop the
+remote work. A parent cancellation or deadline can drop the polling future
 at the Engine guard, so it makes no remote-cancellation claim. There is no task
 persistence, detach, restart/recovery handle, or automatic replay.
 
 - A stdio server is a subprocess with your OS privileges. Its environment
   consists of configured entries and named pass-through variables.
 - HTTP permits HTTPS or plaintext loopback. Set `header_value_env` to name
-  the variable holding a static header value. A configured `ca_file` replaces
-  the system trust roots for that server. Redirects and environment proxies
-  are disabled, and legacy HTTP+SSE is unsupported.
+  the variable holding a static header value. The default client follows only
+  same-origin HTTP 307/308 redirects. Setting `ca_file` replaces system trust
+  roots for that server and disables redirects. Both clients can honor proxy
+  environment variables. Legacy HTTP+SSE is unsupported.
 - MCP effects are unknown while in flight. A dropped connection or timeout
   can leave an interrupted attempt. Inspect the effect before acknowledging
   it. The client will not retry a lost call. A stopped harness may leave a

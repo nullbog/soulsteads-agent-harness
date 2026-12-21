@@ -854,7 +854,7 @@ pub struct McpServerConfig {
     pub refresh_before_call: bool,
     /// Offer schemas on demand. An explicit false opts into eager exposure.
     pub defer_tools: Option<bool>,
-    /// Opt an operator-managed stdio server into foreground MCP Tasks.
+    /// Opt an operator-managed MCP server into foreground Tasks.
     /// Requires modern negotiation, and task state never persists.
     #[serde(default)]
     pub tasks: bool,
@@ -890,6 +890,7 @@ impl McpServerConfig {
                 || self.header_name.is_some()
                 || self.header_value_env.is_some()
                 || self.skills
+                || self.tasks
                 || self.default_approval != ApprovalMode::Deny
                 || self.tools.len() != 1
                 || !matches!(
@@ -897,14 +898,12 @@ impl McpServerConfig {
                     Some(ApprovalMode::Ask | ApprovalMode::Allow)
                 )
             {
-                return Err(bad("OAuth slot requires operator HTTPS with a pinned CA and exactly one explicit tool grant; static auth, default grants and remote skills are excluded".into()));
+                return Err(bad("OAuth slot requires operator HTTPS with a pinned CA and exactly one explicit tool grant; static auth, default grants, remote skills, and MCP tasks are excluded".into()));
             }
         }
-        if self.tasks
-            && (self.source != McpSource::Operator || self.transport != McpTransport::Stdio)
-        {
+        if self.tasks && self.source != McpSource::Operator {
             return Err(bad(
-                "tasks requires an operator-configured stdio MCP server".into(),
+                "tasks requires an operator-configured MCP server".into()
             ));
         }
         match self.transport {
