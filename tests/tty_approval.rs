@@ -285,6 +285,24 @@ async fn modern_chat_uses_real_terminal_and_expands_activity() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn tui_retry_has_its_own_timeline_entry() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![ok(text_body("Initial reply."))]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let pty = open_pty();
+    let child = spawn_terminal(&pty, &s.config_path(), &s.home(), true, true, true);
+    assert!(pty.wait_for("Your session starts here.", 10));
+    pty.type_bytes(b"Initial prompt\r");
+    assert!(pty.wait_for("completed ·", 10));
+    pty.type_bytes(b"/retry\r");
+    assert!(pty.wait_for("requires a receipt-backed Workboard", 10));
+    assert!(pty.wait_for("Failed", 3));
+    pty.type_bytes(b"/exit\r");
+    assert!(finish(child, 10).0.is_some());
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn modern_chat_requires_fresh_explicit_approval() {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![
