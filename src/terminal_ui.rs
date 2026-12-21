@@ -937,7 +937,10 @@ mod activity_tests {
         let view = View::new();
         let mut state = view.0.lock().unwrap();
         for tool_total in [1, 0, 2] {
-            state.past.push_back(Turn { tool_total, ..Turn::default() });
+            state.past.push_back(Turn {
+                tool_total,
+                ..Turn::default()
+            });
         }
         assert_eq!(state.selected_activity(), Some(2));
         state.toggle_activity();
