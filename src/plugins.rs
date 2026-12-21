@@ -83,6 +83,7 @@ impl Manifest {
             refresh_before_call: false,
             defer_tools,
             tasks: false,
+            inline_files: None,
             source: Default::default(),
             require_single_link: false,
         }
