@@ -106,6 +106,14 @@ activity, and Page Up or Page Down to scroll. The timeline shows tool names and
 status, not their output. Approval prompts show complete arguments and ask
 for a fresh, one-time decision. Plain `chat` and scripted output are unchanged.
 
+Reopen a saved session with `chat --tui --session SESSION`. The UI shows
+recent recorded turns and any unknown tool effects before starting a model or
+MCP server. Press F3/F4 to select an older/newer tool group, then F2 to expand
+just that group. Ctrl-P/Ctrl-N recall prompts. Type `/` to find commands and
+press Tab to complete the selected one. Use `/copy` for the latest answer or
+`/copy code` for its last code block. Clipboard copy requires an OSC 52-capable
+terminal and does not include transcript borders or tool activity.
+
 ## Inspect and recover
 
 After a cancellation or process exit, list sessions and inspect one before

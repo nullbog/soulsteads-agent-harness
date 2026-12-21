@@ -151,6 +151,18 @@ fn spawn_terminal(
     terminal_stderr: bool,
     tui: bool,
 ) -> Child {
+    spawn_terminal_session(pty, cfg, home, terminal_stdin, terminal_stderr, tui, None)
+}
+
+fn spawn_terminal_session(
+    pty: &Pty,
+    cfg: &std::path::Path,
+    home: &std::path::Path,
+    terminal_stdin: bool,
+    terminal_stderr: bool,
+    tui: bool,
+    session: Option<&str>,
+) -> Child {
     let slave = std::ffi::CString::new(pty.slave_path.clone()).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_soulsteads-harness"));
     c.arg("--config")
@@ -161,6 +173,9 @@ fn spawn_terminal(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(session) = session {
+        c.arg("--session").arg(session);
+    }
     if tui {
         c.arg("--tui").env("TERM", "xterm-256color");
         let size = libc::winsize {
@@ -339,6 +354,125 @@ fn wait_for_provider_calls(srv: &FakeServer, count: usize) {
         "expected {count} provider requests, saw {}",
         srv.requests.lock().unwrap().len()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopen_inspects_saved_turns_and_never_starts_work_until_submit() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(calls_body(&[(
+            "read",
+            "read_file",
+            r#"{"path":"memo.txt"}"#,
+        )])),
+        ok(text_body("First saved response.")),
+        ok(calls_body(&[("list", "list_dir", r#"{"path":"."}"#)])),
+        ok(text_body("Second saved response.")),
+        ok(text_body("Explicit continuation only.")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    std::fs::write(s.workspace().join("memo.txt"), "private file contents").unwrap();
+    let cfg = s.config_path();
+    let home = s.home();
+    let (id, journal) = seed_tui_session(&cfg, &home, b"Read the memo\nList the folder\n/exit\n");
+    let before = std::fs::read(&journal).unwrap();
+    let canary = d.path().join("mcp-was-started");
+    let read_only = d.path().join("read-only.toml");
+    std::fs::write(&read_only, format!("{}\n[[mcp_servers]]\nname = \"sentinel\"\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"touch {}\"]\n", s.toml(), canary.display())).unwrap();
+
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &read_only, &home, true, true, true, Some(&id));
+    assert!(pty.wait_for("last recorded: completed", 10));
+    assert!(pty.wait_for("Second saved response.", 2));
+    assert!(!String::from_utf8_lossy(&pty.text()).contains("list_dir"));
+    pty.type_bytes(b"\x1bOQ"); // F2, selected latest tool group.
+    assert!(pty.wait_for("list_dir", 3));
+    assert!(!String::from_utf8_lossy(&pty.text()).contains("read_file"));
+    pty.type_bytes(b"\x1bOR\x1bOQ"); // F3 (older), then F2.
+    assert!(pty.wait_for("read_file", 3));
+    pty.type_bytes(b"/copy\r");
+    let encoded = soulsteads_harness::image::base64_encode(b"Second saved response.");
+    assert!(pty.wait_for(&format!("\x1b]52;c;{encoded}\x1b\\"), 3));
+    pty.type_bytes(b"/status\r");
+    assert!(pty.wait_for("No turn started in this chat.", 3));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(std::fs::read(&journal).unwrap(), before);
+    assert!(!canary.exists());
+    assert_eq!(srv.requests.lock().unwrap().len(), 4);
+
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, Some(&id));
+    assert!(pty.wait_for("Second saved response.", 3));
+    pty.type_bytes(b"Continue on request\r");
+    wait_for_provider_calls(&srv, 5);
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(srv.requests.lock().unwrap().len(), 5);
+    assert!(std::fs::read_to_string(&journal)
+        .unwrap()
+        .contains("Explicit continuation only."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopen_preserves_interrupted_attempt_and_reports_unknown_effect() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![
+        ok(calls_body(&[(
+            "read",
+            "read_file",
+            r#"{"path":"memo.txt"}"#,
+        )])),
+        ok(text_body("Completed.")),
+    ])
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    std::fs::write(s.workspace().join("memo.txt"), "note").unwrap();
+    let cfg = s.config_path();
+    let home = s.home();
+    let (id, journal) = seed_tui_session(&cfg, &home, b"Read the memo\n/exit\n");
+    let recorded = std::fs::read_to_string(&journal).unwrap();
+    let kept: String = recorded
+        .split_inclusive('\n')
+        .take_while(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"] != "tool_result"
+        })
+        .collect();
+    assert!(kept.contains("tool_attempt"));
+    std::fs::write(&journal, &kept).unwrap();
+    let pty = open_pty();
+    let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, Some(&id));
+    assert!(pty.wait_for("tool effect unknown", 10));
+    pty.type_bytes(b"\x1bOQ");
+    assert!(pty.wait_for("read_file", 3));
+    pty.type_bytes(b"/exit\r");
+    assert_eq!(finish(child, 10).0, Some(0));
+    assert_eq!(std::fs::read_to_string(&journal).unwrap(), kept);
+    assert_eq!(srv.requests.lock().unwrap().len(), 2);
+}
+
+fn seed_tui_session(
+    cfg: &std::path::Path,
+    home: &std::path::Path,
+    prompts: &[u8],
+) -> (String, std::path::PathBuf) {
+    let pty = open_pty();
+    let mut child = spawn_chat(&pty, cfg, home);
+    child.stdin.as_mut().unwrap().write_all(prompts).unwrap();
+    let (exit, stderr) = finish(child, 10);
+    assert_eq!(exit, Some(0), "{stderr}");
+    let id = stderr
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("session: "))
+        .unwrap()
+        .to_owned();
+    let path = home
+        .join("agents/tester/sessions")
+        .join(format!("{id}.jsonl"));
+    assert!(path.is_file(), "{}", path.display());
+    (id, path)
 }
 
 fn setup_cmd<'a>(d: &'a std::path::Path, url: &'a str) -> Setup<'a> {

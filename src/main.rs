@@ -2851,20 +2851,69 @@ async fn chat(
             }
         }
     });
+    // Opening a saved TUI is an inspect-only action. Don't initialize the
+    // engine or start MCP transports until the operator actually submits work.
+    if let (Some(ui), Some(id)) = (&view, &session) {
+        let store = SessionStore::new(&home, &loaded.config.agent.id);
+        let summary = ui.restore_history(&store, id);
+        let model = sel
+            .model
+            .as_deref()
+            .or(loaded.config.provider.model.as_deref())
+            .unwrap_or("default model");
+        let label = format!("{} · {model}", loaded.config.agent.id);
+        if let Err(e) = ui.open(&label, "Saved session · no work started", Some(id)) {
+            return fail(
+                &HarnessError::Io(format!("cannot open terminal UI: {e}")),
+                false,
+            );
+        }
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = wake.cancelled() => {
+                    ui.close();
+                    std::process::exit(ctl.lock().unwrap().terminating.unwrap_or(130));
+                }
+                r = input.next() => r,
+            };
+            match next {
+                Ok(None) => { ui.close(); return ExitCode::SUCCESS; }
+                Err(e) => {
+                    ui.close();
+                    return fail(&HarnessError::Io(format!("cannot read terminal input: {e}")), false);
+                }
+                Ok(Some(line)) => match line.trim() {
+                    "" => {}
+                    "/exit" | "/quit" => { ui.close(); return ExitCode::SUCCESS; }
+                    "/help" => ui.notice(format!("{CHAT_HELP}\nF2 toggles selected activity; F3/F4 choose a turn. Ctrl-P/Ctrl-N recall prompts.")),
+                    "/status" => ui.notice(format!("{summary}\nNo turn started in this chat.")),
+                    "/session" => ui.notice(format!("Session: {}", terminal_safe(id, false))),
+                    "/stop" => ui.notice("No turn is running in this chat.".into()),
+                    _ => { input.restore_next(line); break; }
+                },
+            }
+        }
+    }
     let sink: Arc<dyn EventSink> = if let Some(ui) = &view {
         ui.clone()
     } else {
         Arc::new(TextSink::default())
     };
-    let prepared = prepare(
+    let prepare_work = prepare(
         &mut loaded,
         &home,
         &sel,
         sink,
         Some(approver),
         &setup_cancel,
-    )
-    .await;
+    );
+    let prepared = if let (Some(ui), Some(_)) = (&view, &session) {
+        ui.notice("Starting the runtime on request…".into());
+        input.during(prepare_work, &setup_cancel).await
+    } else {
+        prepare_work.await
+    };
     let terminating = ctl.lock().unwrap().terminating;
     let (engine, host) = match (prepared, terminating) {
         (Ok(x), None) => x,
@@ -2873,11 +2922,24 @@ async fn chat(
             if let Some(h) = &host {
                 shutdown_bounded(h).await;
             }
+            if let Some(ui) = &view {
+                ui.close();
+            }
             std::process::exit(code);
         }
         // A cancelled connect already shut down what it had started.
-        (Err(_), Some(code)) => std::process::exit(code),
-        (Err(e), None) => return fail(&e, false),
+        (Err(_), Some(code)) => {
+            if let Some(ui) = &view {
+                ui.close();
+            }
+            std::process::exit(code);
+        }
+        (Err(e), None) => {
+            if let Some(ui) = &view {
+                ui.close();
+            }
+            return fail(&e, false);
+        }
     };
     let caps = engine.provider.capabilities();
     // Keep the human prompt off redirected stderr and preserve plain logs
