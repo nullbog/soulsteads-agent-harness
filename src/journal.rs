@@ -998,6 +998,43 @@ impl SessionStore {
         Ok(out)
     }
 
+    /// Read a bounded, identity-checked view from one byte snapshot. This
+    /// never creates locks, repairs a journal, or starts a session.
+    pub fn display_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionDisplaySnapshot, HarnessError> {
+        use std::io::Read;
+        const MAX_BYTES: u64 = 16 * 1024 * 1024;
+        let writer_before = self.writer_live(session_id)?;
+        let file = crate::private::open_read(&self.home, &self.path(session_id)?)?;
+        crate::config::require_single_link(&file.metadata()?, "session journal")
+            .map_err(HarnessError::SessionInvalid)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(HarnessError::SessionInvalid(
+                "journal exceeds display snapshot limit".into(),
+            ));
+        }
+        let state = parse_state(&bytes)?;
+        self.check_identity(&state, session_id)?;
+        let mut records = Vec::new();
+        let mut offset = 0;
+        for raw in bytes.split_inclusive(|b| *b == b'\n') {
+            if let Some(line) = decode_line(raw, offset)? {
+                records.push((line.ts_ms, line.record));
+            }
+            offset += raw.len();
+        }
+        let writer_after = self.writer_live(session_id)?;
+        Ok(SessionDisplaySnapshot {
+            state,
+            records,
+            writer_live: writer_before || writer_after,
+        })
+    }
+
     /// A bounded snapshot from one descriptor, without repairs or lock creation.
     pub(crate) fn closed_snapshot(
         &self,
@@ -1357,6 +1394,14 @@ impl Journal {
         file.sync_data()?;
         Ok(())
     }
+}
+
+/// Bounded read-only session data for an operator display.
+pub struct SessionDisplaySnapshot {
+    pub state: SessionState,
+    pub records: Vec<(u128, Record)>,
+    /// A writer was seen around the read; not a guarantee it is still live.
+    pub writer_live: bool,
 }
 
 /// One run's lifecycle as derived from the journal (see [`derive_runs`]).

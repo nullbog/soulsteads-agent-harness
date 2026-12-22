@@ -28,6 +28,8 @@ use std::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+mod clipboard;
+mod history;
 mod markdown;
 
 const INK: Color = Color::Rgb(221, 229, 238);
@@ -36,6 +38,8 @@ const TEAL: Color = Color::Rgb(108, 225, 196);
 const AMBER: Color = Color::Rgb(248, 201, 111);
 const EDGE: Color = Color::Rgb(100, 137, 187);
 const MAX_TEXT: usize = 64 * 1024;
+// Keep the latest original answer per retained turn, independently of its render.
+const MAX_COPY_SOURCE: usize = 64 * 1024;
 const MAX_TURNS: usize = 24;
 const MAX_TOOLS: usize = 64;
 
@@ -51,25 +55,68 @@ struct State {
     workspace: String,
     session: String,
     dirty: bool,
-    expanded: bool,
+    activity: Option<usize>,
+    activity_expanded: bool,
+    reveal_activity: bool,
+    saved_summary: Option<String>,
+    recall: Option<usize>,
+    draft: String,
+    command_choice: usize,
+    redraw_at: std::time::Instant,
     scroll: u16,
     approval: Option<Approval>,
 }
 #[derive(Default)]
 struct Turn {
     user: String,
+    recall_user: Option<String>,
     messages: Vec<String>,
+    copy_answer: Option<CopyAnswer>,
     delta: String,
     tools: Vec<Tool>,
     tool_total: usize,
     status: String,
     started: Option<std::time::Instant>,
+    elapsed: Option<std::time::Duration>,
+}
+enum CopyAnswer {
+    Exact(String),
+    TooLarge,
 }
 struct Tool {
     id: String,
     name: String,
     status: String,
+    started: Option<std::time::Instant>,
+    elapsed: Option<std::time::Duration>,
 }
+impl Tool {
+    fn recorded(id: &str, name: &str, status: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            name: safe(name, 120, false),
+            status: safe(status, 100, false),
+            started: None,
+            elapsed: None,
+        }
+    }
+}
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("/help", "Command guide"),
+    (
+        "/copy",
+        "Copy latest answer; /copy code copies its last code block",
+    ),
+    ("/status", "Session details"),
+    ("/session", "Session ID"),
+    ("/stop", "Cancel active work"),
+    ("/compact", "Summarize context"),
+    ("/skill", "Use a skill"),
+    ("/retry", "Reattach Workboard goal"),
+    ("/ack", "Acknowledge an uncertain attempt"),
+    ("/exit", "Leave chat"),
+];
 struct Approval {
     detail: String,
     response: oneshot::Sender<bool>,
@@ -105,6 +152,12 @@ fn safe(s: &str, max: usize, multiline: bool) -> String {
     text
 }
 
+fn recall_text(text: &str) -> Option<String> {
+    // Don't silently resubmit a truncated or display-escaped prompt.
+    (!text.is_empty() && text.len() <= 4096 && safe(text, 4096, true) == text)
+        .then(|| text.to_owned())
+}
+
 fn styled(s: impl Into<String>, fg: Color) -> Line<'static> {
     Line::from(Span::styled(s.into(), Style::default().fg(fg)))
 }
@@ -121,7 +174,14 @@ impl View {
             workspace: String::new(),
             session: String::new(),
             dirty: true,
-            expanded: false,
+            activity: None,
+            activity_expanded: false,
+            reveal_activity: false,
+            saved_summary: None,
+            recall: None,
+            draft: String::new(),
+            command_choice: 0,
+            redraw_at: std::time::Instant::now(),
             scroll: 0,
             approval: None,
         })))
@@ -142,6 +202,10 @@ impl View {
         s.label = safe(label, 200, false);
         s.workspace = safe(workspace, 240, false);
         s.session = session.map_or_else(String::new, |id| safe(id, 80, false));
+        if s.screen.is_some() {
+            s.dirty = true;
+            return Ok(());
+        }
         terminal::enable_raw_mode()?;
         let result = (|| {
             execute!(
@@ -157,6 +221,28 @@ impl View {
         }
         result
     }
+    pub(crate) fn restore_history(
+        &self,
+        store: &soulsteads_harness::journal::SessionStore,
+        session: &str,
+    ) -> String {
+        let history = history::History::load(store, session);
+        let mut s = self.0.lock().unwrap();
+        let summary = match history {
+            Ok(h) => {
+                s.past = h.turns;
+                h.summary
+            }
+            Err(e) => format!(
+                "Saved session is unavailable: {} · see show --human",
+                safe(&e.to_string(), 190, false)
+            ),
+        };
+        s.saved_summary = Some(summary.clone());
+        s.dirty = true;
+        summary
+    }
+
     pub(crate) fn close(&self) {
         let mut s = self.0.lock().unwrap();
         if s.screen.take().is_some() {
@@ -181,8 +267,11 @@ impl View {
         }
         s.notices.clear();
         s.scroll = 0;
+        s.activity = None;
+        s.activity_expanded = false;
         s.current = Some(Turn {
             user: safe(text, 4096, true),
+            recall_user: recall_text(text),
             status: "Working".into(),
             started: Some(std::time::Instant::now()),
             ..Turn::default()
@@ -192,7 +281,8 @@ impl View {
     pub(crate) fn end_turn(&self, outcome: &str) {
         let mut s = self.0.lock().unwrap();
         if let Some(t) = s.current.as_mut() {
-            if t.started.take().is_some() {
+            if let Some(start) = t.started.take() {
+                t.elapsed = Some(start.elapsed());
                 t.status = outcome.to_owned();
             }
         }
@@ -208,7 +298,11 @@ impl View {
     }
     fn tick(&self) -> io::Result<Option<String>> {
         let mut s = self.0.lock().unwrap();
-        if s.dirty {
+        if s.dirty
+            || (s.current.as_ref().is_some_and(|t| t.started.is_some())
+                && s.redraw_at.elapsed().as_secs() >= 1)
+        {
+            s.redraw_at = std::time::Instant::now();
             s.draw()?;
         }
         if !event::poll(std::time::Duration::ZERO)? {
@@ -267,9 +361,27 @@ impl View {
             KeyEvent::Key(k) if k.kind != KeyEventKind::Release => {
                 match k.code {
                     _ if interrupt(k) => interrupt_process(),
-                    KeyCode::F(2) => {
-                        s.expanded = !s.expanded;
-                        s.scroll = 0;
+                    KeyCode::F(2) => s.toggle_activity(),
+                    KeyCode::F(3) => s.move_activity(false),
+                    KeyCode::F(4) => s.move_activity(true),
+                    KeyCode::Char('p') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        s.recall_prompt(false)
+                    }
+                    KeyCode::Char('n') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        s.recall_prompt(true)
+                    }
+                    KeyCode::Up if !s.commands().is_empty() => {
+                        s.command_choice = s.command_choice.saturating_sub(1)
+                    }
+                    KeyCode::Down if !s.commands().is_empty() => {
+                        s.command_choice = (s.command_choice + 1).min(s.commands().len() - 1)
+                    }
+                    KeyCode::Tab if !s.commands().is_empty() => {
+                        let command = s.commands()[s.command_choice.min(s.commands().len() - 1)].0;
+                        s.editor = editor();
+                        s.editor.insert_str(command);
+                        s.editor.insert_str(" ");
+                        s.command_choice = 0;
                     }
                     KeyCode::PageUp => s.scroll = s.scroll.saturating_add(8),
                     KeyCode::PageDown => s.scroll = s.scroll.saturating_sub(8),
@@ -285,13 +397,26 @@ impl View {
                     KeyCode::Enter => {
                         let text = s.editor.lines().join("\n");
                         s.editor = editor();
+                        s.recall = None;
+                        s.draft.clear();
+                        s.command_choice = 0;
+                        if text.split_whitespace().next() == Some("/copy") {
+                            let note = s.copy_latest(&text);
+                            s.notices.push_back(note);
+                            if s.notices.len() > 8 {
+                                s.notices.pop_front();
+                            }
+                            return Ok(None);
+                        }
                         return Ok(Some(text));
                     }
                     _ => {
                         // Bound input memory before handing the key to the widget.
                         let len = s.editor.lines().iter().map(|l| l.len() + 1).sum::<usize>();
                         if len < MAX_TEXT || !matches!(k.code, KeyCode::Char(_) | KeyCode::Tab) {
-                            s.editor.input(k);
+                            if s.editor.input(k) {
+                                s.command_choice = 0;
+                            }
                         }
                     }
                 }
@@ -339,7 +464,127 @@ fn interrupt_process() {
 }
 
 impl State {
+    fn copy_latest(&self, command: &str) -> String {
+        let args = command.split_whitespace().skip(1).collect::<Vec<_>>();
+        let code = match args.as_slice() {
+            [] => false,
+            ["code"] => true,
+            _ => return "Usage: /copy [code]".into(),
+        };
+        if self.current.as_ref().is_some_and(|t| t.started.is_some()) {
+            return "Wait for the current answer before copying.".into();
+        }
+        let answer = self
+            .current
+            .iter()
+            .chain(self.past.iter().rev())
+            .find_map(|turn| turn.copy_answer.as_ref());
+        let answer = match answer {
+            Some(CopyAnswer::Exact(answer)) => answer,
+            Some(CopyAnswer::TooLarge) => {
+                return "The latest answer exceeds the exact-copy source limit (64 KiB).".into();
+            }
+            None => return "No answer to copy in the retained turns.".into(),
+        };
+        match clipboard::send(answer, code) {
+            Ok(()) => "Copy sent to the terminal clipboard (OSC 52 support required).".into(),
+            Err(reason) => reason,
+        }
+    }
+
+    fn commands(&self) -> Vec<(&'static str, &'static str)> {
+        let [input] = self.editor.lines() else {
+            return Vec::new();
+        };
+        if !input.starts_with('/') || input.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        COMMANDS
+            .iter()
+            .copied()
+            .filter(|(name, _)| name.starts_with(input))
+            .collect()
+    }
+
+    fn selected_activity(&self) -> Option<usize> {
+        self.activity.or_else(|| {
+            self.past
+                .iter()
+                .chain(self.current.iter())
+                .enumerate()
+                .filter(|(_, t)| t.tool_total > 0)
+                .map(|(i, _)| i)
+                .last()
+        })
+    }
+
+    fn toggle_activity(&mut self) {
+        if let Some(i) = self.selected_activity() {
+            self.activity = Some(i);
+            self.activity_expanded = !self.activity_expanded;
+            self.reveal_activity = true;
+        }
+    }
+
+    fn expanded_activity(&self) -> Option<usize> {
+        self.selected_activity().filter(|_| self.activity_expanded)
+    }
+
+    fn move_activity(&mut self, forward: bool) {
+        let Some(i) = self.selected_activity() else {
+            return;
+        };
+        let choices: Vec<_> = self
+            .past
+            .iter()
+            .chain(self.current.iter())
+            .enumerate()
+            .filter(|(_, t)| t.tool_total > 0)
+            .map(|(i, _)| i)
+            .collect();
+        let next = if forward {
+            choices.into_iter().find(|j| *j > i)
+        } else {
+            choices.into_iter().rev().find(|j| *j < i)
+        }
+        .unwrap_or(i);
+        self.activity = Some(next);
+        if next != i {
+            self.activity_expanded = false;
+        }
+        self.reveal_activity = true;
+    }
+
+    fn recall_prompt(&mut self, forward: bool) {
+        let prompts: Vec<_> = self
+            .past
+            .iter()
+            .chain(self.current.iter())
+            .filter_map(|t| t.recall_user.as_deref())
+            .collect();
+        if prompts.is_empty() || (forward && self.recall.is_none()) {
+            return;
+        }
+        let i = match (self.recall, forward) {
+            (None, _) => {
+                self.draft = self.editor.lines().join("\n");
+                prompts.len() - 1
+            }
+            (Some(i), false) => i.saturating_sub(1),
+            (Some(i), true) => i.saturating_add(1),
+        };
+        self.recall = (i < prompts.len()).then_some(i);
+        self.editor = editor();
+        self.editor
+            .insert_str(prompts.get(i).copied().unwrap_or(&self.draft));
+        self.command_choice = 0;
+    }
+
     fn draw(&mut self) -> io::Result<()> {
+        let selected = self.selected_activity();
+        let expanded = self.expanded_activity();
+        let commands = self.commands();
+        let suggestion = commands.get(self.command_choice.min(commands.len().saturating_sub(1)));
         let Some(screen) = self.screen.as_mut() else {
             return Ok(());
         };
@@ -354,9 +599,10 @@ impl State {
                 }
                 return;
             }
-            let [header, body, composer, footer] = Layout::vertical([
-                Constraint::Length(2),
+            let [header, body, suggestions, composer, footer] = Layout::vertical([
+                Constraint::Length(if self.saved_summary.is_some() { 3 } else { 2 }),
                 Constraint::Min(1),
+                Constraint::Length(u16::from(suggestion.is_some() && self.approval.is_none())),
                 Constraint::Length(5),
                 Constraint::Length(1),
             ])
@@ -368,10 +614,11 @@ impl State {
                 ),
                 Span::styled(format!("   {}", self.label), Style::default().fg(INK)),
             ]);
-            frame.render_widget(
-                Paragraph::new(vec![title, styled(format!("  {}", self.workspace), MUTED)]),
-                header,
-            );
+            let mut header_lines = vec![title, styled(format!("  {}", self.workspace), MUTED)];
+            if let Some(summary) = &self.saved_summary {
+                header_lines.push(styled(format!("  {summary}"), AMBER));
+            }
+            frame.render_widget(Paragraph::new(header_lines), header);
             if let Some(a) = self.approval.as_mut() {
                 let [details, hint] = Layout::vertical([Constraint::Min(1), Constraint::Length(4)])
                     .areas(body.union(composer));
@@ -413,26 +660,39 @@ impl State {
                 return;
             }
             let mut lines = Vec::new();
-            for t in self.past.iter().chain(self.current.iter()) {
-                lines.push(styled("  YOU", AMBER));
-                lines.extend(t.user.lines().map(|line| styled(format!("  {line}"), INK)));
+            let mut activity_line = None;
+            for (i, t) in self.past.iter().chain(self.current.iter()).enumerate() {
+                lines.push(styled("YOU  ", AMBER).right_aligned());
+                lines.extend(
+                    t.user
+                        .lines()
+                        .map(|line| styled(format!("{line}  "), INK).right_aligned()),
+                );
                 lines.push(Line::default());
                 if t.tool_total > 0 {
-                    let chevron = if self.expanded { "▾" } else { "▸" };
-                    lines.push(styled(
-                        format!(
-                            "  {chevron} Activity · {} tool call{} · F2",
-                            t.tool_total,
-                            if t.tool_total == 1 { "" } else { "s" }
-                        ),
-                        TEAL,
-                    ));
-                    if self.expanded {
-                        lines.extend(
-                            t.tools.iter().map(|t| {
-                                styled(format!("    ├─ {}  ·  {}", t.name, t.status), MUTED)
-                            }),
-                        );
+                    let is_expanded = expanded == Some(i);
+                    let chevron = if is_expanded { "▾" } else { "▸" };
+                    let is_selected = selected == Some(i);
+                    if is_selected {
+                        activity_line = Some(lines.len());
+                    }
+                    let title = format!(
+                        "  {chevron} Activity · {} tool call{}{}",
+                        t.tool_total,
+                        if t.tool_total == 1 { "" } else { "s" },
+                        if is_selected { " · F2" } else { "" },
+                    );
+                    lines.push(styled(title, if is_selected { TEAL } else { MUTED }));
+                    if is_expanded {
+                        lines.extend(t.tools.iter().map(|tool| {
+                            let time = duration_label(
+                                tool.elapsed.or_else(|| tool.started.map(|a| a.elapsed())),
+                            );
+                            styled(
+                                format!("    ├─ {}  ·  {}{time}", tool.name, tool.status),
+                                MUTED,
+                            )
+                        }));
                         if t.tool_total > t.tools.len() {
                             lines.push(styled("    └─ More in the session journal", MUTED));
                         }
@@ -450,7 +710,8 @@ impl State {
                         lines.extend(markdown::render(text));
                     }
                 }
-                lines.push(styled(format!("  ── {} ──", t.status), MUTED));
+                let time = duration_label(t.elapsed.or_else(|| t.started.map(|a| a.elapsed())));
+                lines.push(styled(format!("  ── {}{time} ──", t.status), MUTED));
                 lines.push(Line::default());
             }
             if lines.is_empty() {
@@ -463,15 +724,41 @@ impl State {
             for text in &self.notices {
                 lines.extend(text.lines().map(|l| styled(format!("  {l}"), AMBER)));
             }
+            let marker = if self.reveal_activity {
+                self.reveal_activity = false;
+                activity_line.map(|i| {
+                    Paragraph::new(lines[..i].to_vec())
+                        .wrap(Wrap { trim: false })
+                        .line_count(body.width)
+                        .min(u16::MAX as usize) as u16
+                })
+            } else {
+                None
+            };
             let p = Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
                 .style(Style::default().fg(INK));
             let max = (p.line_count(body.width).min(u16::MAX as usize) as u16)
                 .saturating_sub(body.height);
             self.scroll = self.scroll.min(max);
+            if let Some(row) = marker {
+                let start = max - self.scroll;
+                if row < start || row >= start.saturating_add(body.height) {
+                    self.scroll = max.saturating_sub(row.saturating_sub(2));
+                }
+            }
             frame.render_widget(p.scroll((max - self.scroll, 0)), body);
+            if let Some((name, description)) = suggestion {
+                frame.render_widget(
+                    Paragraph::new(styled(
+                        format!("  {name}  ·  {description}  (↑/↓ choose, Tab complete)"),
+                        TEAL,
+                    )),
+                    suggestions,
+                );
+            }
             frame.render_widget(&self.editor, composer);
-            let hints = "  Enter send · Alt+Enter newline · F2 activity · PgUp/PgDn scroll";
+            let hints = "  Enter send · F2 activity · F3/F4 turn · PgUp/PgDn scroll · /help";
             let footer_text = if !self.session.is_empty() && footer.width >= 96 {
                 format!(
                     "{hints} · {}",
@@ -531,23 +818,37 @@ impl EventSink for View {
             Event::AssistantMessage { content } => {
                 t.delta.clear();
                 if let Some(text) = content.as_deref().filter(|text| !text.trim().is_empty()) {
-                    if t.messages.len() == 12 {
-                        t.messages.remove(0);
-                    }
-                    t.messages.push(safe(text, MAX_TEXT / 4, true));
+                    t.record_answer(text, false);
                 }
             }
-            Event::ToolProposed { call_id, name, .. } => {
+            Event::ToolProposed {
+                call_id,
+                name,
+                approval,
+                ..
+            } => {
                 t.tool_total += 1;
                 if t.tools.len() < MAX_TOOLS {
-                    t.tools.push(Tool {
-                        id: call_id.clone(),
-                        name: safe(name, 120, false),
-                        status: "proposed".into(),
-                    });
+                    t.tools.push(Tool::recorded(
+                        call_id,
+                        name,
+                        if approval == "ask" {
+                            "waiting for approval"
+                        } else {
+                            "proposed"
+                        },
+                    ));
                 }
             }
-            Event::ToolAttempt { call_id, .. } => t.tool(call_id, "running"),
+            Event::ToolApproval {
+                call_id, decision, ..
+            } => t.tool(call_id, decision),
+            Event::ToolAttempt { call_id, .. } => {
+                if let Some(tool) = t.find_tool(call_id) {
+                    tool.status = "running".into();
+                    tool.started = Some(std::time::Instant::now());
+                }
+            }
             Event::ToolResult {
                 call_id, status, ..
             } => t.tool(call_id, status),
@@ -558,17 +859,13 @@ impl EventSink for View {
             Event::RunFinished {
                 status, final_text, ..
             } => {
-                if let Some(text) = final_text {
-                    let text = safe(text, MAX_TEXT / 4, true);
-                    if t.messages.last() != Some(&text) {
-                        t.messages.push(text);
-                    }
+                if let Some(text) = final_text.as_deref().filter(|text| !text.trim().is_empty()) {
+                    t.record_answer(text, true);
                 }
                 t.delta.clear();
                 t.status = safe(status, 80, false);
                 if let Some(start) = t.started.take() {
-                    t.status
-                        .push_str(&format!(" · {:.1}s", start.elapsed().as_secs_f64()));
+                    t.elapsed = Some(start.elapsed());
                 }
             }
             _ => {}
@@ -576,10 +873,36 @@ impl EventSink for View {
     }
 }
 
+fn duration_label(elapsed: Option<std::time::Duration>) -> String {
+    elapsed.map_or_else(String::new, |t| format!(" · {:.1}s", t.as_secs_f64()))
+}
+
 impl Turn {
+    fn record_answer(&mut self, text: &str, deduplicate_render: bool) {
+        self.copy_answer = Some(if text.len() <= MAX_COPY_SOURCE {
+            CopyAnswer::Exact(text.to_owned())
+        } else {
+            CopyAnswer::TooLarge
+        });
+        let displayed = safe(text, MAX_TEXT / 4, true);
+        if deduplicate_render && self.messages.last() == Some(&displayed) {
+            return;
+        }
+        if self.messages.len() >= 12 {
+            self.messages.remove(0);
+        }
+        self.messages.push(displayed);
+    }
+
+    fn find_tool(&mut self, id: &str) -> Option<&mut Tool> {
+        self.tools.iter_mut().rev().find(|t| t.id == id)
+    }
     fn tool(&mut self, id: &str, status: &str) {
-        if let Some(tool) = self.tools.iter_mut().rev().find(|t| t.id == id) {
+        if let Some(tool) = self.find_tool(id) {
             tool.status = safe(status, 100, false);
+            if let Some(start) = tool.started.take() {
+                tool.elapsed = Some(start.elapsed());
+            }
         }
     }
 }
@@ -630,5 +953,38 @@ impl Approver for View {
             },
             Some(false) => deny("declined on the terminal".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn only_selected_turn_can_have_details_open() {
+        let view = View::new();
+        let mut state = view.0.lock().unwrap();
+        for tool_total in [1, 0, 2] {
+            state.past.push_back(Turn {
+                tool_total,
+                ..Turn::default()
+            });
+        }
+        assert_eq!(state.selected_activity(), Some(2));
+        state.toggle_activity();
+        assert_eq!(state.expanded_activity(), Some(2));
+        state.move_activity(false);
+        assert_eq!(state.selected_activity(), Some(0));
+        assert_eq!(state.expanded_activity(), None);
+        state.toggle_activity();
+        assert_eq!(state.expanded_activity(), Some(0));
+        state.move_activity(true);
+        assert_eq!(state.selected_activity(), Some(2));
+        assert_eq!(state.expanded_activity(), None);
+        state.toggle_activity();
+        state.move_activity(true);
+        assert_eq!(state.expanded_activity(), Some(2));
+        state.toggle_activity();
+        assert_eq!(state.expanded_activity(), None);
     }
 }

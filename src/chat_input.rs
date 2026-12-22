@@ -41,6 +41,10 @@ impl ChatInput {
         self.read_line().await
     }
 
+    pub(crate) fn restore_next(&mut self, line: String) {
+        self.queued.push_front(line);
+    }
+
     async fn read_line(&mut self) -> io::Result<Option<String>> {
         if let Some(ui) = &self.view {
             return ui.next().await;

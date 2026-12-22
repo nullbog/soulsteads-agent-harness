@@ -2751,6 +2751,19 @@ During a turn or compaction, /stop or Ctrl-C cancels the work.
 At the prompt, Ctrl-C exits (130). SIGTERM cancels work and exits (143).
 End a line with a backslash to continue on the next line.";
 
+fn queue_chat_ack(arguments: &str, ack: &mut Vec<String>) -> String {
+    let ids: Vec<String> = arguments.split_whitespace().map(str::to_string).collect();
+    if ids.is_empty() {
+        return "usage: /ack <attempt_id> ... (see `show <session>`)".into();
+    }
+    let note = format!(
+        "will acknowledge {} on the next turn",
+        terminal_safe(&format!("{ids:?}"), false)
+    );
+    ack.extend(ids);
+    note
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn chat(
     mut loaded: soulsteads_harness::config::Loaded,
@@ -2851,20 +2864,114 @@ async fn chat(
             }
         }
     });
+    let mut ack: Vec<String> = vec![];
+    // Opening a saved TUI is an inspect-only action. Don't initialize the
+    // engine or start MCP transports until the operator actually submits work.
+    if let (Some(ui), Some(id)) = (&view, &session) {
+        let store = SessionStore::new(&home, &loaded.config.agent.id);
+        let summary = ui.restore_history(&store, id);
+        let model = sel
+            .model
+            .as_deref()
+            .or(loaded.config.provider.model.as_deref())
+            .unwrap_or("default model");
+        let label = format!("{} · {model}", loaded.config.agent.id);
+        if let Err(e) = ui.open(&label, "Saved session · no work started", Some(id)) {
+            return fail(
+                &HarnessError::Io(format!("cannot open terminal UI: {e}")),
+                false,
+            );
+        }
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = wake.cancelled() => {
+                    ui.close();
+                    std::process::exit(ctl.lock().unwrap().terminating.unwrap_or(130));
+                }
+                r = input.next() => r,
+            };
+            let line = match next {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    ui.close();
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    ui.close();
+                    return fail(
+                        &HarnessError::Io(format!("cannot read terminal input: {e}")),
+                        false,
+                    );
+                }
+            };
+            let t = line.trim();
+            let (command, arguments) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+            match command {
+                "" => {}
+                "/exit" | "/quit" => {
+                    ui.close();
+                    return ExitCode::SUCCESS;
+                }
+                "/help" => ui.notice(format!(
+                    "{CHAT_HELP}\nF2 toggles selected activity; F3/F4 choose a turn. Ctrl-P/Ctrl-N recall prompts."
+                )),
+                "/status" if arguments.is_empty() => {
+                    ui.notice(format!("{summary}\nNo turn started in this chat."));
+                }
+                "/status" => ui.notice("usage: /status".into()),
+                "/session" => ui.notice(format!("Session: {}", terminal_safe(id, false))),
+                "/stop" if arguments.is_empty() => {
+                    ui.notice("No turn is running in this chat.".into());
+                }
+                "/stop" => ui.notice("usage: /stop".into()),
+                "/ack" => ui.notice(queue_chat_ack(arguments, &mut ack)),
+                "/retry" if !arguments.is_empty() => {
+                    ui.notice("usage: /retry (uses the current session)".into());
+                }
+                "/retry" if approve_ask => {
+                    ui.notice(
+                        "[retry] reopen chat without --approve-ask to keep the original approval checks.".into()
+                    );
+                }
+                "/compact" if !arguments.is_empty() => ui.notice("usage: /compact".into()),
+                "/skill" if arguments.trim_start().split_once(char::is_whitespace).is_none() => {
+                    ui.notice("usage: /skill <name> <task>".into());
+                }
+                "/retry" | "/compact" | "/skill" => {
+                    input.restore_next(line);
+                    break;
+                }
+                c if c.starts_with('/') => ui.notice(format!(
+                    "unknown command {}; {CHAT_HELP}",
+                    terminal_safe(c, false)
+                )),
+                _ => {
+                    input.restore_next(line);
+                    break;
+                }
+            }
+        }
+    }
     let sink: Arc<dyn EventSink> = if let Some(ui) = &view {
         ui.clone()
     } else {
         Arc::new(TextSink::default())
     };
-    let prepared = prepare(
+    let prepare_work = prepare(
         &mut loaded,
         &home,
         &sel,
         sink,
         Some(approver),
         &setup_cancel,
-    )
-    .await;
+    );
+    let prepared = if let (Some(ui), Some(_)) = (&view, &session) {
+        ui.notice("Starting the runtime on request…".into());
+        input.during(prepare_work, &setup_cancel).await
+    } else {
+        prepare_work.await
+    };
     let terminating = ctl.lock().unwrap().terminating;
     let (engine, host) = match (prepared, terminating) {
         (Ok(x), None) => x,
@@ -2873,11 +2980,24 @@ async fn chat(
             if let Some(h) = &host {
                 shutdown_bounded(h).await;
             }
+            if let Some(ui) = &view {
+                ui.close();
+            }
             std::process::exit(code);
         }
         // A cancelled connect already shut down what it had started.
-        (Err(_), Some(code)) => std::process::exit(code),
-        (Err(e), None) => return fail(&e, false),
+        (Err(_), Some(code)) => {
+            if let Some(ui) = &view {
+                ui.close();
+            }
+            std::process::exit(code);
+        }
+        (Err(e), None) => {
+            if let Some(ui) = &view {
+                ui.close();
+            }
+            return fail(&e, false);
+        }
     };
     let caps = engine.provider.capabilities();
     // Keep the human prompt off redirected stderr and preserve plain logs
@@ -2925,7 +3045,6 @@ async fn chat(
     // The process exit status also reflects invalid local commands and retry
     // outcomes. Do not present either as the result of a submitted chat turn.
     let mut last_turn: Option<RunStatus> = None;
-    let mut ack: Vec<String> = vec![];
     loop {
         if ctl.lock().unwrap().terminating.is_some() {
             break;
@@ -3020,16 +3139,7 @@ async fn chat(
                 true
             }
             "/ack" => {
-                let ids: Vec<String> = t.split_whitespace().skip(1).map(str::to_string).collect();
-                if ids.is_empty() {
-                    notice!("usage: /ack <attempt_id> ... (see `show <session>`)");
-                } else {
-                    notice!(
-                        "will acknowledge {} on the next turn",
-                        terminal_safe(&format!("{ids:?}"), false)
-                    );
-                    ack.extend(ids);
-                }
+                notice!("{}", queue_chat_ack(arguments, &mut ack));
                 continue;
             }
             "/skill" => {
