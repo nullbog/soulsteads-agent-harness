@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 from http.server import HTTPServer
+from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic
 
@@ -51,18 +52,62 @@ with HTTPServer(("127.0.0.1", 0), Peer) as server:
     try:
         binary = Path(sys.argv[1]).resolve(strict=True)
         env = {**os.environ, "HARNESS_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
-               "PATH": f"{binary.parent}{os.pathsep}{os.environ['PATH']}",
                "NO_PROXY": "127.0.0.1"}
         env.pop("HARNESS_API_KEY", None)
-        start = monotonic()
-        result = subprocess.run(["bash", "-s", "--", MODEL], env=env,
-                                input=Path("install.sh").read_text(),
-                                capture_output=True, text=True, timeout=45)
-        assert server.failure is None, server.failure
-        assert result.returncode == 0, result.stderr
-        assert server.turn == 2, server.turn
-        assert FINAL in result.stdout, result.stdout
-        print(f"Quickstart: real CLI, loopback fixture, read_file verified in {monotonic() - start:.2f}s")
+        env.pop("HARNESS_BIN", None)
+        script = Path("install.sh").read_text()
+
+        def quickstart(label, run_env):
+            server.turn = 0
+            server.failure = None
+            start = monotonic()
+            result = subprocess.run(["bash", "-s", "--", MODEL], env=run_env,
+                                    input=script, capture_output=True, text=True, timeout=45)
+            assert server.failure is None, server.failure
+            assert result.returncode == 0, result.stderr
+            assert server.turn == 2, server.turn
+            assert FINAL in result.stdout, result.stdout
+            print(f"Quickstart ({label}): real CLI, loopback fixture, "
+                  f"read_file verified in {monotonic() - start:.2f}s")
+
+        quickstart("PATH", {**env, "PATH": f"{binary.parent}{os.pathsep}{env['PATH']}"})
+        with TemporaryDirectory(prefix="harness archive ") as archive:
+            unpacked = Path(archive).resolve() / "soulsteads-harness"
+            unpacked.symlink_to(binary)
+            quickstart("explicit archive path", {**env, "HARNESS_BIN": str(unpacked)})
+
+        # Exercise the install guide's real first run, with the provider fixture
+        # replacing only the model. The config, own workspace, and session stay
+        # on disk and are reopened by a second CLI invocation.
+        with TemporaryDirectory(prefix="harness configured ") as directory:
+            root = Path(directory).resolve()
+            workspace = root / "workspace"
+            workspace.mkdir()
+            (workspace / "notes.txt").write_text("Release notes belong in docs/.\n")
+            config = root / "agent.toml"
+            home = root / "state"
+            config.write_text(
+                '[agent]\nid = "reader"\ninstructions = "Cite the file you read."\n'
+                f'[provider]\nbase_url_env = "HARNESS_BASE_URL"\nmodel = "{MODEL}"\n'
+                f'[grants]\nworkspace = {json.dumps(str(workspace))}\ntools = ["read_file"]\n'
+            )
+            command = [str(binary), "--config", str(config), "--home", str(home)]
+            server.turn = 0
+            server.failure = None
+            result = subprocess.run(
+                [*command, "run", "--format", "text", "Read notes.txt and cite it."],
+                env=env, capture_output=True, text=True, timeout=45, check=True,
+            )
+            assert server.failure is None, server.failure
+            assert server.turn == 2 and FINAL in result.stdout, result.stdout
+            listed = subprocess.run(
+                [*command, "sessions"], env=env, capture_output=True, text=True,
+                timeout=10, check=True,
+            )
+            saved = json.loads(listed.stdout)
+            assert saved['agent_id'] == 'reader' and len(saved['sessions']) == 1, saved
+            assert home.is_dir() and config.is_file()
+            print("Configured first run: own workspace read and saved session reopened")
     finally:
         server.shutdown()
         worker.join()
