@@ -312,6 +312,9 @@ async fn tui_retry_has_its_own_timeline_entry() {
     pty.type_bytes(b"/retry\r");
     assert!(pty.wait_for("requires a receipt-backed Workboard", 10));
     assert!(pty.wait_for("Failed", 3));
+    pty.type_bytes(b"/copy\r");
+    let encoded = soulsteads_harness::image::base64_encode(b"Initial reply.");
+    assert!(pty.wait_for(&format!("\x1b]52;c;{encoded}\x1b\\"), 3));
     pty.type_bytes(b"/exit\r");
     assert!(finish(child, 10).0.is_some());
     assert_eq!(srv.requests.lock().unwrap().len(), 1);
@@ -445,6 +448,37 @@ async fn reopen_inspects_saved_turns_and_never_starts_work_until_submit() {
     assert!(std::fs::read_to_string(&journal)
         .unwrap()
         .contains("Explicit continuation only."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_copy_code_uses_exact_answer_past_display_limit_live_and_reopened() {
+    let d = tempfile::tempdir().unwrap();
+    let code = "first line\nlast line\n";
+    let answer = format!(
+        "```text\nolder block\n```\n\n{}\n\n```text\n{code}```",
+        "a".repeat(16 * 1024 - 42)
+    );
+    let srv = start(vec![ok(text_body(&answer)), ok(text_body(&answer))]).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let cfg = s.config_path();
+    let home = s.home();
+    let (id, _) = seed_tui_session(&cfg, &home, b"Saved code\n/exit\n");
+    let encoded = soulsteads_harness::image::base64_encode(code.as_bytes());
+    let expected = format!("\x1b]52;c;{encoded}\x1b\\");
+    for session in [Some(id.as_str()), None] {
+        let pty = open_pty();
+        let child = spawn_terminal_session(&pty, &cfg, &home, true, true, true, session);
+        assert!(pty.wait_for("Compose", 10));
+        if session.is_none() {
+            pty.type_bytes(b"Live code\r");
+            assert!(pty.wait_for("completed", 10));
+        }
+        pty.type_bytes(b"/copy code\r");
+        assert!(pty.wait_for(&expected, 4));
+        pty.type_bytes(b"/exit\r");
+        assert_eq!(finish(child, 10).0, Some(0));
+    }
+    assert_eq!(srv.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

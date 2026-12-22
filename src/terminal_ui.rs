@@ -38,6 +38,8 @@ const TEAL: Color = Color::Rgb(108, 225, 196);
 const AMBER: Color = Color::Rgb(248, 201, 111);
 const EDGE: Color = Color::Rgb(100, 137, 187);
 const MAX_TEXT: usize = 64 * 1024;
+// Keep the latest original answer per retained turn, independently of its render.
+const MAX_COPY_SOURCE: usize = 64 * 1024;
 const MAX_TURNS: usize = 24;
 const MAX_TOOLS: usize = 64;
 
@@ -69,12 +71,17 @@ struct Turn {
     user: String,
     recall_user: Option<String>,
     messages: Vec<String>,
+    copy_answer: Option<CopyAnswer>,
     delta: String,
     tools: Vec<Tool>,
     tool_total: usize,
     status: String,
     started: Option<std::time::Instant>,
     elapsed: Option<std::time::Duration>,
+}
+enum CopyAnswer {
+    Exact(String),
+    TooLarge,
 }
 struct Tool {
     id: String,
@@ -464,12 +471,20 @@ impl State {
             ["code"] => true,
             _ => return "Usage: /copy [code]".into(),
         };
-        let turn = self.current.as_ref().or_else(|| self.past.back());
-        if turn.is_some_and(|t| t.started.is_some()) {
+        if self.current.as_ref().is_some_and(|t| t.started.is_some()) {
             return "Wait for the current answer before copying.".into();
         }
-        let Some(answer) = turn.and_then(|t| t.messages.last()) else {
-            return "No answer to copy.".into();
+        let answer = self
+            .current
+            .iter()
+            .chain(self.past.iter().rev())
+            .find_map(|turn| turn.copy_answer.as_ref());
+        let answer = match answer {
+            Some(CopyAnswer::Exact(answer)) => answer,
+            Some(CopyAnswer::TooLarge) => {
+                return "The latest answer exceeds the exact-copy source limit (64 KiB).".into();
+            }
+            None => return "No answer to copy in the retained turns.".into(),
         };
         match clipboard::send(answer, code) {
             Ok(()) => "Copy sent to the terminal clipboard (OSC 52 support required).".into(),
@@ -803,10 +818,7 @@ impl EventSink for View {
             Event::AssistantMessage { content } => {
                 t.delta.clear();
                 if let Some(text) = content.as_deref().filter(|text| !text.trim().is_empty()) {
-                    if t.messages.len() == 12 {
-                        t.messages.remove(0);
-                    }
-                    t.messages.push(safe(text, MAX_TEXT / 4, true));
+                    t.record_answer(text, false);
                 }
             }
             Event::ToolProposed {
@@ -847,11 +859,8 @@ impl EventSink for View {
             Event::RunFinished {
                 status, final_text, ..
             } => {
-                if let Some(text) = final_text {
-                    let text = safe(text, MAX_TEXT / 4, true);
-                    if t.messages.last() != Some(&text) {
-                        t.messages.push(text);
-                    }
+                if let Some(text) = final_text.as_deref().filter(|text| !text.trim().is_empty()) {
+                    t.record_answer(text, true);
                 }
                 t.delta.clear();
                 t.status = safe(status, 80, false);
@@ -869,6 +878,22 @@ fn duration_label(elapsed: Option<std::time::Duration>) -> String {
 }
 
 impl Turn {
+    fn record_answer(&mut self, text: &str, deduplicate_render: bool) {
+        self.copy_answer = Some(if text.len() <= MAX_COPY_SOURCE {
+            CopyAnswer::Exact(text.to_owned())
+        } else {
+            CopyAnswer::TooLarge
+        });
+        let displayed = safe(text, MAX_TEXT / 4, true);
+        if deduplicate_render && self.messages.last() == Some(&displayed) {
+            return;
+        }
+        if self.messages.len() >= 12 {
+            self.messages.remove(0);
+        }
+        self.messages.push(displayed);
+    }
+
     fn find_tool(&mut self, id: &str) -> Option<&mut Tool> {
         self.tools.iter_mut().rev().find(|t| t.id == id)
     }

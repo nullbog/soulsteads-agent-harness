@@ -111,7 +111,10 @@ recent recorded turns and any unknown tool effects before starting a model or
 MCP server. Press F3/F4 to select an older/newer tool group, then F2 to expand
 just that group. Ctrl-P/Ctrl-N recall prompts. Type `/` to find commands and
 press Tab to complete the selected one. Use `/copy` for the latest answer or
-`/copy code` for its last code block. Clipboard copy requires an OSC 52-capable
+`/copy code` for its last code block. An answerless turn does not hide an earlier
+answer. Copy does not use the clipped display text: exact source is retained up
+to 64 KiB per visible turn, and clipboard payloads are limited to 8 KiB.
+Clipboard copy requires an OSC 52-capable
 terminal and does not include transcript borders or tool activity.
 
 ## Inspect and recover

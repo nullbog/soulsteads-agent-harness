@@ -1,4 +1,4 @@
-use super::{recall_text, safe, Tool, Turn, MAX_TEXT, MAX_TOOLS, MAX_TURNS};
+use super::{recall_text, safe, Tool, Turn, MAX_TOOLS, MAX_TURNS};
 use soulsteads_harness::{
     error::HarnessError,
     journal::{derive_runs, Record, SessionDisplaySnapshot, SessionStore},
@@ -106,10 +106,7 @@ impl History {
                     check_id: None,
                     ..
                 } if !text.trim().is_empty() => {
-                    if t.messages.len() == 12 {
-                        t.messages.remove(0);
-                    }
-                    t.messages.push(safe(text, MAX_TEXT / 4, true));
+                    t.record_answer(text, false);
                 }
                 Record::RunStarted { .. } => {
                     run_start.insert(run.as_str(), *ms);
