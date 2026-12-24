@@ -4,14 +4,23 @@
 
 ### Added
 
-- Start an opt-in full-screen terminal chat with `soulsteads-harness chat --tui`. It adds a multiline composer, per-turn tool activity, prompt history, and commands to copy the latest answer or its last code block. Plain chat and piped use do not require `--tui`.
+- Start an opt-in full-screen terminal chat with `soulsteads-harness chat --tui`. It adds Markdown rendering, a multiline composer, expandable per-turn tool activity, prompt history, and commands to copy the latest answer or its last code block. Plain chat and piped use do not require `--tui`.
 - Reopen a saved terminal chat with `chat --tui --session SESSION` to inspect recent recorded turns and tool activity before starting new work. Review the session journal for the full record.
+- Configure an LLM endpoint, model, API style and optional credential environment-variable name from the native TUI using `/config`, including first-run setup without an existing configuration. Saving creates a separate private profile (or the first profile), with explicit relaunch instructions; it neither starts provider work nor changes existing sessions.
 - Follow negotiated MCP tasks in the foreground over stdio and Streamable HTTP. Experimental inline uploads are available through an explicit operator command on supported servers.
+- Watch detailed local goal status from a fresh terminal without replaying work or repeating unchanged snapshots (`--watch-secs`). Local artifact status distinguishes recorded verification from current evidence.
 
 ### Changed
 
 - Workboard-backed A2A tasks verify delivery before reporting completion. This applies when Workboard delivery is configured, not to every A2A task.
-- The [first-run guide](docs/START-HERE.md) starts with an installed CLI, then walks through a read-only task and how to inspect or resume its session.
+- The [first-run guide](docs/START-HERE.md) starts with an installed CLI and real workspace, then walks through a first task and how to inspect or resume its retained session. The product-owned Bash installer verifies the published download.
+- Native isolation documentation records the scope and evidence from the four-platform v0.2.0 qualification, including the differences between Linux and macOS.
+
+### Fixed
+
+- Keep terminal retry status separate from the original turn and bound composer input. Honor an explicitly narrowed workspace when saving a new profile, and allow `/stop` to cancel first-prompt runtime startup without dispatching the queued prompt.
+- Preserve private context and recovery boundaries across checkpoints: bound repeated recovery attempts and keep run-local recall out of durable selected-history snapshots.
+- Retain reported numeric usage for validated standalone JSON Responses refusals without emitting the refused output or accepting malformed accounting data.
 
 ### Upgrade
 
