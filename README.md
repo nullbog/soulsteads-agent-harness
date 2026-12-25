@@ -4,9 +4,11 @@
 
 ![Agent Harness — Run a session you can inspect.](assets/masthead.svg)
 
-**Build a team of agents that can hand off work, review each other’s results, and pick up where they left off.**
+**Build an agent team that can pick up where it left off.**
 
-Run one agent for a quick question or give a larger job to a team. Harness records what the agents did so you can review their work, decide what to accept, and come back later without guessing what happened.
+Self-hosted Harness runs agents with separate roles, models and permissions. Let one agent make a change and another independently review it; keep their task history so you can inspect the results and resume work later. Start with a single agent, then add teammates when a job needs another set of eyes.
+
+The v0.3.0 source includes a full-screen terminal UI. [Try the terminal UI](docs/START-HERE.md#try-the-full-screen-terminal-ui)
 
 [Build a team](#build-a-team-with-a2a) · [Install Harness](#install-from-source) · [Run your first task](#run-a-read-only-task) · [Use in Neovim](docs/EDITORS.md) · [All guides](docs/guide.md)
 
@@ -37,16 +39,13 @@ Run one agent for a quick question or give a larger job to a team. Harness recor
 
 ### Work directly in your terminal
 
-
-Chat with your agent, follow its tool activity, and reopen an earlier session without starting new work. Expand individual turns to see which tools ran and whether they completed. Pick up the conversation from the same composer when you're ready.
-
-*Shown: a recorded release-checklist session using the native terminal UI with an example model. The full-screen UI is in the v0.3.0 source.* [Try the terminal UI](docs/START-HERE.md#try-the-full-screen-terminal-ui)
+In the source-preview terminal UI, expand individual turns to see which tools ran and whether they completed. Reopen an earlier session and continue from the same composer.
 
 **Source preview.** A2A currently connects named peers on the same machine. The local patch trial and goal recovery are separate workflows, not a promise of unattended team execution. Check the [tested workflows and limits](docs/QUALIFICATION.md) before relying on them.
 
 <a name="what-you-can-do"></a>
 
-Harness runs the sessions and uses a tool-capable OpenAI-compatible model endpoint you provide. [Agent Home](https://github.com/soulsteads/soulsteads-agent-home) keeps an agent’s instructions and skills; [Agent Messaging](https://github.com/soulsteads/soulsteads-agent-messaging) brings a supported agent into chat. Neither is required.
+Harness is the agent runtime in [Soulsteads team agent infrastructure](https://github.com/soulsteads/soulsteads). It runs sessions using a tool-capable OpenAI-compatible model endpoint you provide; Workboard is an optional shared goal and task layer. [Agent Home](https://github.com/soulsteads/soulsteads-agent-home) keeps an agent’s instructions and skills; [Agent Messaging](https://github.com/soulsteads/soulsteads-agent-messaging) brings a supported agent into chat. Neither is required.
 
 ## Get started
 
@@ -55,7 +54,7 @@ Harness runs the sessions and uses a tool-capable OpenAI-compatible model endpoi
 <a name="install-from-source"></a>
 <a name="what-you-can-download"></a>
 
-Install the released CLI on Linux or macOS. No clone or source build needed:
+Install the published v0.2.0 CLI on Linux or macOS. No clone or source build needed. To try newer features shown in the v0.3.0 source preview, use the source-build guide below:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
