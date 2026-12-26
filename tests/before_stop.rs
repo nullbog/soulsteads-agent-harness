@@ -413,6 +413,98 @@ async fn checker_provider_error_fails_closed() {
 }
 
 #[tokio::test]
+async fn filtered_checker_reply_cannot_dispatch_allowed_tool_or_publish_content() {
+    let filtered: (u64, Step) = (
+        0,
+        Box::new(|_| {
+            let mut response = resp(
+                Some("synthetic checker reply withheld"),
+                vec![ToolCall {
+                    id: "synthetic-call".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"README.md"}"#.into(),
+                }],
+                "content_filter",
+            );
+            response.usage.prompt_tokens = Some(31);
+            response.usage.completion_tokens = Some(9);
+            Ok(response)
+        }),
+    );
+    let f = fx("", CHK_TOOLS, vec![text("done"), filtered]);
+    let out = f.run("t", None).await;
+    assert_eq!(out.status, RunStatus::Failed, "{out:?}");
+    assert!(
+        out.reason.as_deref().unwrap().contains("content_filter"),
+        "{out:?}"
+    );
+    assert!(out.final_text.is_none());
+    assert_eq!(out.tool_calls, 0);
+    assert_eq!(f.calls(), 2);
+    let records = f.journal(&out.session_id);
+    assert!(!records
+        .iter()
+        .any(|r| r["kind"] == "assistant_message" && !r["check_id"].is_null()));
+    assert!(!records.iter().any(|r| r["kind"] == "tool_attempt"));
+    assert!(!serde_json::to_string(&records)
+        .unwrap()
+        .contains("synthetic checker reply withheld"));
+    let usage = records
+        .iter()
+        .find(|r| r["kind"] == "model_usage" && r["check_id"].is_string())
+        .unwrap();
+    assert_eq!(usage["prompt_tokens"], 31);
+    assert_eq!(usage["completion_tokens"], 9);
+}
+
+#[tokio::test]
+async fn checker_refusal_usage_is_attributed_to_its_check() {
+    let f = fx(
+        "",
+        "",
+        vec![
+            text("done"),
+            (
+                0,
+                Box::new(|_| {
+                    Err(HarnessError::provider_at(
+                        "response_validation",
+                        "response_refusal",
+                        "the provider returned a refusal; its content is withheld",
+                    )
+                    .with_usage(Usage {
+                        prompt_tokens: Some(31),
+                        completion_tokens: Some(9),
+                        ..Default::default()
+                    })
+                    .with_served_model(Some("scripted-served".into())))
+                }),
+            ),
+        ],
+    );
+    let out = f.run("t", None).await;
+    assert_eq!(out.status, RunStatus::Failed, "{out:?}");
+    assert!(out.final_text.is_none());
+    assert_eq!(f.calls(), 2);
+    let records = f.journal(&out.session_id);
+    let usage: Vec<_> = records
+        .iter()
+        .filter(|r| r["kind"] == "model_usage")
+        .collect();
+    assert_eq!(usage.len(), 2, "{records:?}");
+    let checker = usage.iter().find(|r| r["check_id"].is_string()).unwrap();
+    assert_eq!(checker["ordinal"], 2);
+    assert_eq!(checker["prompt_tokens"], 31);
+    assert_eq!(checker["completion_tokens"], 9);
+    assert_eq!(checker["served_model"], "scripted-served");
+    let decision = records
+        .iter()
+        .find(|r| r["kind"] == "before_stop_decision")
+        .unwrap();
+    assert_eq!(decision["decision"], "error");
+}
+
+#[tokio::test]
 async fn checker_tool_call_is_denied_not_executed_no_self_approval() {
     let f = fx(
         "",
@@ -1437,6 +1529,7 @@ fn required_evidence_needs_enabled_granted_tools_and_positive_budget() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_rejects_worker_only_but_default_and_explicit_false_stay_optional() {
     for mode in ["", "require_checker_evidence = false", REQUIRED] {
@@ -1471,6 +1564,7 @@ async fn required_evidence_rejects_worker_only_but_default_and_explicit_false_st
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_accepts_current_success_exact_alias_or_full_id_only() {
     for citation in ["alias", "full", "worker", "unknown"] {
@@ -1547,6 +1641,7 @@ async fn required_evidence_accepts_current_success_exact_alias_or_full_id_only()
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_failed_denied_invalid_and_subset_results_cannot_complete() {
     for (approval, args) in [
@@ -1592,6 +1687,7 @@ async fn required_evidence_failed_denied_invalid_and_subset_results_cannot_compl
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_failure_allows_worker_repair_and_fresh_check() {
     let f = command_fx(
@@ -1624,6 +1720,7 @@ async fn required_evidence_failure_allows_worker_repair_and_fresh_check() {
 /// that worker result as transcript-only (never this check's evidence), show
 /// no current result before the checker's own call, and ask unconditionally
 /// for that call; after the call the checker's result is listed as current.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_second_check_labels_worker_test_as_transcript_only() {
     let f = command_fx(
@@ -1694,6 +1791,7 @@ async fn required_evidence_second_check_labels_worker_test_as_transcript_only() 
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_prior_check_does_not_allow_tool_free_second_check() {
     let f = command_fx(
@@ -1715,6 +1813,7 @@ async fn required_evidence_prior_check_does_not_allow_tool_free_second_check() {
     assert!(o.reason.unwrap().contains("no current checker evidence"));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn required_evidence_tool_free_refusal_preserves_cancellation_precedence() {
     let c = CancellationToken::new();
@@ -1842,6 +1941,7 @@ fn checker_commands_require_explicit_original_tool_and_command_grants() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn checker_command_executes_test_artifacts_and_normalizes_current_citation() {
     let decision: (u64, Step) = (
@@ -1906,6 +2006,7 @@ async fn checker_command_executes_test_artifacts_and_normalizes_current_citation
     assert_eq!(f.calls(), 4);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn checker_command_denials_do_not_execute_or_self_approve() {
     for (approval, args) in [
@@ -1942,6 +2043,7 @@ async fn checker_command_denials_do_not_execute_or_self_approve() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn checker_command_nonzero_and_sandbox_denial_remain_error_evidence() {
     for outside in [false, true] {
@@ -1973,6 +2075,7 @@ async fn checker_command_nonzero_and_sandbox_denial_remain_error_evidence() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn checker_command_cancel_and_deadline_preserve_unknown_effect_and_never_retry() {
     for (cancel_run, required) in [(true, false), (false, false), (true, true), (false, true)] {
@@ -2057,6 +2160,7 @@ async fn checker_command_cancel_and_deadline_preserve_unknown_effect_and_never_r
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn checker_commands_cannot_reset_cumulative_limits() {
     for (limits, ran) in [("max_tool_calls = 1", false), ("max_turns = 3", true)] {
@@ -2086,6 +2190,7 @@ fn used(step: (u64, Step), p: u64, c: u64) -> (u64, Step) {
         Box::new(move |req| {
             let mut r = f(req)?;
             r.usage = Usage {
+                details: Default::default(),
                 prompt_tokens: Some(p),
                 completion_tokens: Some(c),
             };

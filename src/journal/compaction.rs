@@ -100,6 +100,7 @@ pub fn messages(records: &[Record]) -> Vec<Message> {
 
 fn project_message(r: &Record) -> Option<Message> {
     match r {
+        Record::ForkContext { message } => Some(message.clone()),
         Record::UserMessage {
             content, images, ..
         } => Some(if images.is_empty() {
@@ -111,6 +112,13 @@ fn project_message(r: &Record) -> Option<Message> {
                 content: content.clone(),
                 images: images.clone(),
             }
+        }),
+        Record::GoalDecision {
+            decision,
+            feedback: Some(content),
+            ..
+        } if decision == "continue" => Some(Message::User {
+            content: content.clone(),
         }),
         Record::JobNotification {
             state,
@@ -345,7 +353,8 @@ pub fn latest(records: &[Record]) -> Result<Option<Checkpoint<'_>>, HarnessError
         || req.covered_records == 0
         || req.covered_records > started_at
         || req.max_requests != 1
-        || req.max_output_tokens != OUTPUT_TOKENS
+        || req.max_output_tokens == 0
+        || req.max_output_tokens > OUTPUT_TOKENS
         || req.max_output_bytes != OUTPUT_MAX
     {
         return Err(invalid("invalid coverage/version/resource provenance"));

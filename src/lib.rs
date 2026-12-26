@@ -10,27 +10,42 @@
 
 pub mod a2a;
 pub mod acp;
+pub mod approval_shadow;
 pub mod beneath;
 pub mod config;
 pub mod engine;
 pub mod error;
 pub mod events;
 pub mod followup;
+pub mod goal;
+pub mod goal_worker;
 pub mod hooks;
 pub mod image;
 pub mod instructions;
 pub mod interactive;
 pub mod journal;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod plugins;
 pub mod policy;
 pub mod private;
+#[cfg(target_os = "linux")]
+pub mod process_lifetime;
 pub mod provider;
+pub mod reasoning;
+#[cfg(target_os = "linux")]
+pub mod sandbox;
+#[cfg(not(target_os = "linux"))]
+#[path = "sandbox_unavailable.rs"]
 pub mod sandbox;
 pub mod skills;
 pub mod tasks;
 pub mod tls;
 pub mod tools;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod trusted_launch;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[path = "trusted_launch_unavailable.rs"]
 pub mod trusted_launch;
 pub mod usage;
 
@@ -79,6 +94,18 @@ pub fn effective_mcp_configs(
                     c.ca_file = Some(loaded.config_dir.join(ca));
                 }
             }
+            if let Some(oauth) = &mut c.oauth_slot {
+                for path in [
+                    &mut oauth.home,
+                    &mut oauth.pins,
+                    &mut oauth.key_file,
+                    &mut oauth.issuer_credential,
+                ] {
+                    if !path.is_absolute() {
+                        *path = loaded.config_dir.join(&*path);
+                    }
+                }
+            }
             if c.transport == config::McpTransport::Stdio {
                 c.cwd = Some(match (&c.cwd, workspace) {
                     (Some(p), _) if p.is_absolute() => p.clone(),
@@ -90,6 +117,48 @@ pub fn effective_mcp_configs(
             c
         })
         .collect()
+}
+
+/// Select exactly one effective operator-configured MCP origin without starting
+/// any peer. CLI routes that name an origin use this before accepting input so
+/// their cwd/path resolution and trusted-launch refusal stay identical to the
+/// general MCP connector.
+pub fn selected_operator_mcp_config(
+    loaded: &config::Loaded,
+    origin: &str,
+    workspace: Option<&Path>,
+) -> Result<config::McpServerConfig, HarnessError> {
+    if loaded.config.trusted_launch.is_some() {
+        return Err(HarnessError::Config(
+            "[trusted_launch] MCP connections are unavailable".into(),
+        ));
+    }
+    let mut selected: Vec<_> = effective_mcp_configs(loaded, &[], workspace)
+        .into_iter()
+        .filter(|config| config.source == config::McpSource::Operator && config.name == origin)
+        .collect();
+    if selected.len() != 1 {
+        return Err(HarnessError::Config(
+            "mcp-upload requires enabled inline_files for the exact operator-selected origin"
+                .into(),
+        ));
+    }
+    let selected = selected.pop().expect("length checked above");
+    selected.validate()?;
+    Ok(selected)
+}
+
+/// Start exactly one selected operator-configured MCP origin. General engine
+/// and ACP callers keep using [`connect_mcp`], which intentionally starts all
+/// configured peers.
+pub async fn connect_selected_operator_mcp(
+    loaded: &config::Loaded,
+    origin: &str,
+    workspace: Option<&Path>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<mcp::McpHost, HarnessError> {
+    let selected = selected_operator_mcp_config(loaded, origin, workspace)?;
+    mcp::McpHost::connect_inline_upload(&selected, &loaded.config.limits, cancel).await
 }
 
 /// Start the MCP servers for one run or ACP session. The caller owns the host
@@ -105,8 +174,44 @@ pub async fn connect_mcp(
             "[trusted_launch] MCP connections are unavailable".into(),
         ));
     }
+    if loaded
+        .config
+        .mcp_servers
+        .iter()
+        .any(|server| server.oauth_slot.is_some())
+        && (!client.is_empty() || workspace.is_some())
+    {
+        return Err(HarnessError::Config(
+            "OAuth session does not admit client-supplied servers or workspaces".into(),
+        ));
+    }
     let cfgs = effective_mcp_configs(loaded, client, workspace);
     mcp::McpHost::connect(&cfgs, &loaded.config.limits, cancel).await
+}
+
+/// Connect the one operator-pinned stdio Workboard server for a supervised CLI
+/// goal. The server dies with its native Harness owner, including on SIGKILL.
+#[cfg(target_os = "linux")]
+pub async fn connect_supervised_workboard(
+    loaded: &config::Loaded,
+    workspace: Option<&Path>,
+    executable: &std::fs::File,
+    database_identity: (u64, u64),
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<mcp::McpHost, HarnessError> {
+    use std::os::fd::AsRawFd;
+    let mut cfgs = effective_mcp_configs(loaded, &[], workspace);
+    if let [cfg] = cfgs.as_mut_slice() {
+        // Keep the configured identity in the Engine. Exec the exact verified
+        // native binary even if an installer replaces the path during startup.
+        cfg.command = Some(format!("/proc/self/fd/{}", executable.as_raw_fd()));
+    }
+    let host = mcp::McpHost::connect_owned_stdio(&cfgs, &loaded.config.limits, cancel).await?;
+    if let Err(error) = host.require_owned_stdio_database(database_identity) {
+        host.shutdown().await;
+        return Err(error);
+    }
+    Ok(host)
 }
 
 /// Resolve a client-supplied directory to a workspace the operator's config
@@ -155,7 +260,7 @@ pub fn build_engine_with(
     sink: Arc<dyn events::EventSink>,
     opts: EngineOptions,
 ) -> Result<Engine, HarnessError> {
-    let provider = provider::from_config(&loaded.config.provider)?;
+    let provider = provider::from_config(&loaded.config.provider, loaded.config.memory.is_some())?;
     build_engine_from(loaded, home, sink, opts, provider)
 }
 
@@ -200,9 +305,17 @@ fn build_engine_from(
         }
         launch.admit(home)?;
     }
+    let local_goal = matches!(cfg.goal, Some(goal::GoalConfig::LocalArtifact(_)));
+    if local_goal && (opts.workspace.is_some() || !opts.client_mcp.is_empty() || opts.mcp.is_some())
+    {
+        return Err(HarnessError::Config(
+            "local [goal] does not admit workspace overrides or client MCP".into(),
+        ));
+    }
     let sources = instructions::load(loaded)?;
     let ws_path = opts.workspace.or_else(|| cfg.grants.workspace.clone());
     let mut job_runner: Option<Arc<tools::CommandJobs>> = None;
+    let mut goal_workspace = None;
     let (registry, grants) = match (&ws_path, cfg.grants.tools.is_empty()) {
         (Some(ws), false) => {
             let ws = tools::Workspace::new(
@@ -226,6 +339,16 @@ fn build_engine_from(
             }
             let root = ws.root().to_string_lossy().into_owned();
             let ws = Arc::new(ws);
+            if local_goal {
+                let config_path = loaded.config_file.canonicalize()?;
+                if config_path.starts_with(ws.root()) || workspace_overlaps_home(ws.root(), home) {
+                    return Err(HarnessError::Config(
+                        "local goal config and session home must be outside its workspace".into(),
+                    ));
+                }
+                goal_workspace = Some(ws.clone());
+            }
+
             let mut reg = tools::ToolRegistry::with_file_tools(ws.clone());
             if cfg.grants_commands() {
                 check_command_authority(loaded, home, Some(ws.root()))?;
@@ -256,10 +379,18 @@ fn build_engine_from(
     };
     if let Some(d) = cfg.delegation.as_ref().filter(|d| d.enabled) {
         engine::delegation::validate_paths(d, ws_path.as_deref(), home, &loaded.config_file)?;
-        if !opts.client_mcp.is_empty() || opts.mcp.is_some() {
+        let goal_team = cfg
+            .goal
+            .as_ref()
+            .and_then(goal::GoalConfig::workboard)
+            .filter(|goal| goal.delegate_group);
+        if !opts.client_mcp.is_empty() || (opts.mcp.is_some() && goal_team.is_none()) {
             return Err(error::HarnessError::Config(
                 "delegation does not admit MCP tools in this increment".into(),
             ));
+        }
+        if let Some(goal) = goal_team {
+            goal::team::validate_paths(loaded, goal, ws_path.as_deref(), home)?;
         }
     }
     // Skills: discovered from this agent's explicit roots only.
@@ -289,6 +420,67 @@ fn build_engine_from(
             None
         };
     let mut tool_names: Vec<String> = cfg.grants.tools.clone();
+    const MEMORY: &str = tools::local_memory::NAME;
+    let memory_approval = cfg
+        .grants
+        .approval
+        .get(MEMORY)
+        .copied()
+        .unwrap_or(policy::ApprovalMode::Ask);
+    let memory = cfg
+        .memory
+        .as_ref()
+        .filter(|_| cfg.grants.tools.iter().any(|tool| tool == MEMORY))
+        .map(|memory| -> Result<_, HarnessError> {
+            // Pin the exact configured endpoint/model and effective workspace.
+            let config_dir = if loaded.config_dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                loaded.config_dir.as_path()
+            };
+            let dir = config_dir
+                .canonicalize()
+                .map_err(|_| HarnessError::Config("memory config directory unavailable".into()))?;
+            let source_path = memory.path(&dir);
+            let workspace = grants
+                .as_deref()
+                .ok_or_else(|| HarnessError::Config("memory requires a workspace".into()))?;
+            let configured = cfg
+                .grants
+                .workspace
+                .as_ref()
+                .and_then(|path| path.canonicalize().ok());
+            if configured.as_deref() != Some(Path::new(workspace)) {
+                return Err(HarnessError::Config(
+                    "memory recall is unavailable with a different effective workspace".into(),
+                ));
+            }
+            if source_path.starts_with(workspace) || resolved(&source_path).starts_with(workspace) {
+                return Err(HarnessError::Config(
+                    "memory file must be outside the granted workspace".into(),
+                ));
+            }
+            tools::local_memory::validate_recipient(&cfg.provider.resolve_base_url()?)?;
+            let source = tools::local_memory::LocalMemory::new(
+                &dir,
+                memory.clone(),
+                &cfg.agent.id,
+                cfg.limits.tool_output_max_bytes,
+            )?;
+            if !source.admits(&provider.endpoint_id(), provider.model()) {
+                return Err(HarnessError::Config(
+                    "memory recipient does not match the configured model endpoint and name".into(),
+                ));
+            }
+            tool_names.push(memory.identity(
+                &source_path,
+                &cfg.agent.id,
+                workspace,
+                memory_approval.as_str(),
+            ));
+            Ok(source)
+        })
+        .transpose()?;
     // The discovered skill set (names + SKILL.md hashes) is pinned like grants.
     if let Some(set) = &skill_set {
         tool_names.extend(set.pins());
@@ -304,13 +496,28 @@ fn build_engine_from(
             tool_names.push(j.identity());
         }
     }
-    // The MCP server configuration identities are part of the pinned grants.
-    tool_names.extend(
-        cfg.mcp_servers
-            .iter()
-            .chain(opts.client_mcp.iter())
-            .map(|c| c.identity()),
-    );
+    // Preserve static and stdio identities. For OAuth, compare the same
+    // resolved configuration used to connect, then pin that connection's
+    // verified semantic authority (not a second read of mutable pin files).
+    let raw_mcp = cfg.mcp_servers.iter().chain(opts.client_mcp.iter());
+    if cfg
+        .mcp_servers
+        .iter()
+        .any(|server| server.oauth_slot.is_some())
+    {
+        let resolved = effective_mcp_configs(loaded, &opts.client_mcp, ws_path.as_deref());
+        tool_names.extend(raw_mcp.zip(resolved.iter()).map(|(raw, effective)| {
+            if raw.oauth_slot.is_some() {
+                opts.mcp
+                    .as_ref()
+                    .map_or_else(|| effective.identity(), |h| h.grant_identity(effective))
+            } else {
+                raw.identity()
+            }
+        }));
+    } else {
+        tool_names.extend(raw_mcp.map(|server| server.identity()));
+    }
     if let Some(d) = cfg.delegation.as_ref().filter(|d| d.enabled) {
         tool_names.push(format!("delegation:{}", d.identity()));
     }
@@ -322,12 +529,17 @@ fn build_engine_from(
         tool_names.push(launch.identity());
     }
     tool_names.extend(cfg.hooks.before_tool.identity());
+    tool_names.extend(cfg.goal.as_ref().map(goal::GoalConfig::identity));
     tool_names.sort();
     tool_names.dedup();
     let mcp_expected = !cfg.mcp_servers.is_empty() || !opts.client_mcp.is_empty();
     let mut registry = registry;
     let mut policy = policy::Policy::new(&cfg.grants, &cfg.limits);
     policy.before_tool = cfg.hooks.before_tool;
+    if let Some(memory) = memory {
+        registry.register_local_memory(memory);
+        policy.approval.insert(MEMORY.into(), memory_approval);
+    }
     // run_command defaults to `ask` (a human decides each command) unless the
     // operator set its mode explicitly.
     if cfg.grants.tools.iter().any(|t| t == "run_command") {
@@ -360,7 +572,18 @@ fn build_engine_from(
     if cfg.grants_a2a_wait() {
         registry.register_a2a_read(a2a::TaskTool::new(cfg, true));
     }
-    let system_pin_text = instructions::compose_system_prompt(&sources);
+    let mut system_pin_text = instructions::compose_system_prompt(&sources);
+    if let Some(goal) = cfg
+        .goal
+        .as_ref()
+        .and_then(goal::GoalConfig::workboard)
+        .filter(|goal| goal.delegate_group)
+    {
+        system_pin_text.push_str(&format!(
+            "\n\n[Harness Workboard team] Use delegate_group once for two independent scoped contributions before submitting. Only issue_get and the exact assigned epic's submission and reviewed reopen are available. For issue_submit provide key, expected_revision, summary and evidence: []; Harness attaches both native receipt digests and hashes the configured files {}. After submitting, reply so Harness can wait for the independent Workboard reviewer. Correct the existing report after a verified rejection without another group. Do not review or close your own work.\n",
+            serde_json::to_string(&goal.artifact_paths).expect("artifact paths serialize"),
+        ));
+    }
     let mut system_prompt = system_pin_text.clone();
     if let Some(set) = &skill_set {
         if !set.skills.is_empty() {
@@ -391,7 +614,25 @@ fn build_engine_from(
             registry.register(Arc::new(engine::delegation::DelegateGroupTool));
         }
     }
+    if local_goal
+        && policy
+            .granted_tools
+            .iter()
+            .any(|name| !goal::local_goal_file_tool(name))
+    {
+        return Err(HarnessError::Config(
+            "local [goal] requires only scoped file tools in the effective tool policy".into(),
+        ));
+    }
+    let goal = cfg
+        .goal
+        .clone()
+        .map(|config| {
+            goal::GoalVerifier::new(config, goal_workspace, &cfg.mcp_servers, ws_path.as_deref())
+        })
+        .transpose()?;
     Ok(Engine {
+        goal_reviewer: engine::goal_reviewer::Reviewer::from_config(cfg),
         session_identity_model: None,
         jobs: job_runner,
         delegation,
@@ -408,6 +649,7 @@ fn build_engine_from(
             .collect(),
         sink,
         approver: opts.approver.unwrap_or_else(|| Arc::new(policy::DenyAsk)),
+        record_approval_waits: cfg.observation.approval_waits,
         grants: GrantsIdentity {
             workspace: grants,
             tools: tool_names,
@@ -415,12 +657,14 @@ fn build_engine_from(
         mcp: opts.mcp,
         mcp_expected,
         skills: skill_set,
+        goal,
         before_stop: cfg
             .hooks
             .before_stop
             .clone()
             .filter(|h| h.enabled)
             .map(hooks::BeforeStopHook::new),
+        workboard: None,
     })
 }
 
@@ -569,6 +813,16 @@ pub fn check_command_authority(
             ));
         }
     }
+    if let Some(memory) = &cfg.memory {
+        if cfg
+            .grants
+            .tools
+            .iter()
+            .any(|tool| tool == tools::local_memory::NAME)
+        {
+            files.push(("memory source".into(), memory.path(&loaded.config_dir)));
+        }
+    }
     let refuse = |what: &str, wname: &str, w: &Path| {
         HarnessError::Config(format!(
             "run_command: {wname} ({}) would let commands write {what}; refused so a command cannot rewrite the harness's own state or configuration. Use a workspace/writable directory disjoint from it",
@@ -685,3 +939,5 @@ fn command_tool(
         None => command,
     })
 }
+
+pub mod workspace_checkpoint;

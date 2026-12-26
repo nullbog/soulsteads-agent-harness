@@ -1,0 +1,242 @@
+# Build and run Agent Harness
+
+[Back to Agent Harness](../README.md) · [All guides](guide.md)
+
+## Install a release
+
+On a supported Linux or macOS machine, run the Agent Harness Bash installer.
+It verifies and installs only the published Harness CLI:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/soulsteads/soulsteads-agent-harness/main/scripts/install-release.sh | bash
+```
+
+If it prints an `export PATH` command, run that in your terminal, then check
+`soulsteads-harness --version`. Alternatively, install from a
+[native archive or Debian package](native-releases.md). No background service
+is needed. To install a version other than the Bash installer's pin, use the
+packages on that version's release page once it is published.
+
+## Set up your workspace
+
+Harness needs the URL and exact model ID of an OpenAI-compatible Chat
+Completions server you already use. Choose a model that supports tool calls
+for the first read-only task. Harness does not download a model or create a
+provider account.
+
+In your terminal, create a private config directory and choose a separate
+directory for session data:
+
+```bash
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/soulsteads-harness"
+harness_home="${XDG_DATA_HOME:-$HOME/.local/share}/soulsteads-harness"
+(umask 077; mkdir -p "$config_dir" "$harness_home")
+```
+
+Use your editor to create `agent.toml` in the config directory. If the file
+already exists, keep your settings and review them instead of replacing it.
+Replace the model ID and the absolute workspace path with your own:
+
+```toml
+[agent]
+id = "reader"
+instructions = "Inspect the workspace using the granted tools. Cite any file you read."
+
+[provider]
+base_url_env = "HARNESS_BASE_URL"
+model = "YOUR_MODEL_ID"
+# api_key_env = "HARNESS_API_KEY"
+
+[grants]
+workspace = "/absolute/path/to/your/workspace"
+tools = ["read_file"]
+```
+
+In the same terminal, set `HARNESS_BASE_URL` to your server's actual
+`/v1` URL and export it. If your provider requires a key, uncomment the
+`api_key_env` line and supply the key privately through that environment
+variable, not in the config or in shell history.
+
+On Linux, Harness loads system CA roots at startup even for a plain HTTP
+endpoint. In a minimal container, install the system CA bundle (for example
+`ca-certificates` on Debian) or set `SSL_CERT_FILE` to a readable CA bundle.
+
+## Run a read-only task
+
+Choose a real file in the workspace you're willing to send to your model.
+Replace `README.md` below with that file's relative path:
+
+```bash
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" \
+  run --format text 'Read README.md and tell me what this project is for. Cite the file you read.'
+```
+
+A successful run prints an answer grounded in the file you chose. The
+configuration and journal stay in the directories above. Use `chat` instead
+of `run` for a conversation or see [inspect and recover](#inspect-and-recover)
+to reopen a recorded session. Ctrl+C cancels an active task; there is no
+service to stop. See the [annotated configuration](../examples/agent.example.toml)
+before granting additional tools.
+
+## Try the full-screen terminal UI
+
+The full-screen UI is in the v0.3.0 source. Until v0.3.0 packages are published,
+[build from source](#install-from-source) to try it. On v0.2.0, use plain
+`chat`; it does not support `--tui`.
+
+Use `chat --tui` in a terminal to get the conversation above a fixed multiline
+composer. Press Enter to send, Alt+Enter for a newline, F2 to expand tool
+activity, and Page Up or Page Down to scroll. The timeline shows tool names and
+status, not their output. Approval prompts show complete arguments and ask
+for a fresh, one-time decision. Plain chat and piped use do not require `--tui`.
+
+Reopen a saved session with `chat --tui --session SESSION`. The UI shows
+recent recorded turns and tool activity before starting a model or MCP
+server. Use the session journal for the full record, including unknown tool
+effects. Press F3/F4 to select an older/newer tool group, then F2 to expand
+just that group. Ctrl-P/Ctrl-N recall prompts. Type `/` to find commands and
+press Tab to complete the selected one. Use `/copy` for the latest answer or
+`/copy code` for its last code block. An answerless turn does not hide an earlier
+answer. Copy does not use the clipped display text: exact source is retained up
+to 64 KiB per visible turn, and clipboard payloads are limited to 8 KiB.
+Clipboard copy requires an OSC 52-capable
+terminal and does not include transcript borders or tool activity.
+
+### Configure an LLM from the terminal
+
+Type `/config` in the native TUI. It displays the current model and endpoint
+origin without credentials. You can start with `chat --tui` without a config;
+the first profile starts with no tools, workspace grants or MCP servers and
+is saved in your Harness data home. If you provide a missing `--config` path,
+its existing parent directory is used. The TUI also opens if an existing
+configuration is missing its model, endpoint or credential environment variable.
+Opening the TUI does not launch MCP or model work until a chat turn is submitted. Then enter the setup commands shown in chat:
+
+```
+/config endpoint http://127.0.0.1:8000/v1
+/config model your-model-id
+/config key-env none
+/config save
+```
+
+For a credentialed server, specify its **environment variable name** instead
+of `none` (not the API key itself); export it on the host before restarting.
+Credential references require HTTPS or literal HTTP loopback. For the
+Responses API, also select `/config kind openai-responses` and supply an
+explicit environment reference. No existing provider credentials or
+provider-specific options are carried across.
+
+`/config cancel` discards the draft. Save creates a new private config
+alongside the current config (or the first profile at the chosen path) without
+changing the original or starting a connection. Other existing configuration,
+including grants, stays the same. Exit and
+start **a new session** using the path shown in the TUI:
+
+```sh
+soulsteads-harness --config NEW_PROFILE_PATH --home YOUR_HOME chat --tui
+```
+
+If you start again with only `chat --tui`, Harness prints an explicit
+relaunch command for the saved first profile rather than guessing which
+profile to use. If you supplied model or workspace overrides, retain those
+when selecting the config. Do not resume an old session using the new profile;
+old sessions remain pinned to their
+original endpoint and model.
+
+## Inspect and recover
+
+After a cancellation or process exit, list sessions and inspect one before
+continuing. Use the same config and data home:
+
+```sh
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" sessions
+session=REPLACE_WITH_SESSION_ID
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" show --human "$session"
+soulsteads-harness --config "$config_dir/agent.toml" --home "$harness_home" \
+  run --session "$session" 'Continue from the recorded evidence and check the current files.'
+```
+
+Ctrl-C cancels an active run. Completed edits stay on disk. If inspection
+reports an interrupted attempt with unknown effects, check the actual state
+before using `--ack-interrupted ATTEMPT_ID`. The acknowledgement records the
+uncertainty and allows continuation without replaying the attempt. See
+[recovery and operator limits](../docs/OPERATIONS.md#recovery) before resuming a
+mutating task or responding to a journal error.
+
+To start a new conversation from an earlier turn without rerunning tools or
+rewinding files, see [Fork a conversation](../docs/conversation-forks.md).
+
+For a session with a durable goal, inspect its recorded decisions, remaining
+budget and verification in the terminal or export a private local browser
+report. [Inspect a durable goal](../docs/OPERATIONS.md#inspect-a-durable-goal)
+
+After unexpected process loss during a receipt-backed Workboard review, reopen
+the original session with `chat --session SESSION_ID` and enter `/retry`.
+Harness checks the current review before doing more work. [Retry a Workboard goal](../docs/OPERATIONS.md#retry-a-workboard-goal)
+
+## Install from source
+
+Use Linux or macOS, a current stable Rust toolchain, and a C compiler and linker
+for the TLS dependency. The preparation build used Rust and Cargo 1.100.0.
+From the extracted source directory:
+
+```sh
+cargo fetch --locked
+cargo build --release --locked --offline --target-dir ../harness-target
+install -d "$HOME/.local/bin"
+install -m 755 ../harness-target/release/soulsteads-harness "$HOME/.local/bin/"
+export PATH="$HOME/.local/bin:$PATH"
+soulsteads-harness --version
+```
+
+Skip the fetch if you already have the locked dependencies cached. For an
+offline build, test and installed smoke check, use the
+[Linux verification command](../docs/OPERATIONS.md#verify-on-linux-without-credentials).
+
+On macOS, run the source test suite with `cargo test --locked`. Landlock and
+delegated trusted launch require Linux. A configuration that requests either
+is refused on macOS. Native read-only and file-tool sessions use the same
+workspace grants. Use a Linux environment when you need kernel-confined
+command execution.
+
+### What you can download
+
+The [native release guide](native-releases.md) lists tar.gz archives for Linux
+amd64 and ARM64 and for Mac Intel and Apple Silicon. Linux also has Debian
+packages. Verify the checksum before installing and keep the shipped notice
+files with the executable. The original [v0.1.0 prerelease](https://github.com/soulsteads/soulsteads-agent-harness/releases/tag/v0.1.0)
+remains source-only.
+
+## Optional developer smoke check
+
+The repository's `install.sh` is an isolated smoke check, **not a Harness
+installer**. It uses an already installed Harness, a loopback Chat
+Completions test provider with tool support, and a disposable workspace.
+From the checkout, run:
+
+```bash
+HARNESS_BASE_URL=http://127.0.0.1:8000/v1 bash install.sh YOUR_FIXTURE_MODEL_ID
+```
+
+If the verified executable is only in an unpacked archive, set
+`HARNESS_BIN` to its absolute path first. The check cleans up its scratch
+session and does not affect your real configuration.
+
+## Operator guides
+
+- [Architecture](../docs/ARCHITECTURE.md)
+- [Tools, recovery, approvals, context and usage](../docs/OPERATIONS.md)
+- [ACP, MCP, A2A and Agent Skills](../docs/PROTOCOLS.md) and [Neovim setup](../docs/EDITORS.md)
+- [Run an authenticated ACP WebSocket listener](../docs/OPERATIONS.md#serve-acp-over-websocket)
+- [Installable MCP plugins](../docs/PROTOCOLS.md#installable-mcp-plugins)
+- [Owned child tasks](../docs/DELEGATION.md), [session evidence](../docs/SESSION_EVIDENCE.md), and
+  [read-only pinned web retrieval](../docs/PINNED_WEB.md)
+
+File tools are confined by workspace path checks. Use the documented command
+sandbox settings for subprocesses and run only trusted MCP servers. Keep
+the harness home private. Journals can contain prompts, tool output, and
+attachment references. For support, share the version and a redacted
+diagnostic rather than a raw journal or config.
+
+Licensed under [Apache-2.0](../LICENSE). Third-party components retain their own
+licenses and notices. See [distribution notes](../docs/OPERATIONS.md#distribution).

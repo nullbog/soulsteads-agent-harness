@@ -15,11 +15,18 @@
 
 mod client;
 mod receipts;
+mod reconcile;
+pub(crate) use client::reconcile_configured_task;
+pub(crate) use client::valid_task_state;
+pub(crate) mod workboard;
 pub use client::{get_task as get_peer_task, wait_task as wait_peer_task, TaskReadOutcome};
 pub(crate) use client::{
     SendTool, TaskTool, GET_TOOL, MIN_SEND_OUTPUT, MIN_TASK_OUTPUT, SEND_TOOL, WAIT_TOOL,
 };
 pub use receipts::inspect as inspect_send_receipts;
+pub(crate) use receipts::reconciliation as select_reconciliation;
+pub(crate) use reconcile::authorize as authorize_reconciliation;
+pub use reconcile::{reconcile_peer_task, ReconciledTask};
 
 use crate::config::Loaded;
 use crate::engine::{RunOutcome, RunRequest};
@@ -69,6 +76,8 @@ struct Registry {
     /// task id -> context id for the newest `max_tasks_retained` tasks.
     index: HashMap<String, String>,
     order: VecDeque<String>,
+    /// Number of evicted admissions; keeps sequence keys stable as retention advances.
+    evicted: u128,
 }
 
 struct State {
@@ -86,6 +95,8 @@ struct State {
     /// Marks the sessions this server created: only those are A2A contexts.
     markers: PathBuf,
     reg: Mutex<Registry>,
+    /// Admission sequence keys are only valid within this listener instance.
+    cursor_epoch: uuid::Uuid,
     runs: Mutex<tokio::task::JoinSet<()>>,
     streams: AtomicUsize,
     /// Contexts that exist (markers counted at start) plus fresh ones reserved
@@ -108,6 +119,9 @@ const E_EXTENDED_CARD: i64 = -32007;
 const E_VERSION: i64 = -32009;
 /// JSON-RPC implementation-defined server error range (used for auth/limits).
 const E_SERVER: i64 = -32000;
+const ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+const ERROR_INFO_DOMAIN: &str = "a2a-protocol.org";
+const BLOCKING_WAIT_TIMEOUT: &str = "BLOCKING_WAIT_TIMEOUT";
 
 struct RpcErr {
     http: u16,
@@ -139,8 +153,8 @@ impl RpcErr {
     fn body(&self, id: &Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "error": {
             "code": self.code, "message": self.message,
-            "data": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                      "reason": self.reason, "domain": "a2a-protocol.org", "metadata": self.meta}]}})
+            "data": [{"@type": ERROR_INFO_TYPE,
+                      "reason": self.reason, "domain": ERROR_INFO_DOMAIN, "metadata": self.meta}]}})
     }
     fn response(&self, id: &Value) -> Response {
         json_response(self.http, &self.body(id))
@@ -488,6 +502,32 @@ fn agent_message(task: &str, ctx: &str, suffix: &str, text: &str) -> Value {
 /// statuses map truthfully: only `completed` is COMPLETED; `uncertain` and
 /// interrupted (never finished, no live run) work is FAILED with an explicit
 /// note, never COMPLETED.
+/// Reconstruct the exact part shape emitted by `parse_send`.
+fn user_history_parts(
+    text: &str,
+    boundaries: &[crate::journal::A2aTextPartBoundary],
+    clean: impl Fn(&str) -> String,
+) -> Option<Vec<Value>> {
+    let mut end = 0;
+    let mut parts = Vec::with_capacity(boundaries.len());
+    for span in boundaries {
+        // The writer inserts a newline only after accumulated text is nonempty.
+        let start = if end == 0 {
+            0
+        } else if text.as_bytes().get(end) == Some(&b'\n') {
+            end + 1
+        } else {
+            return None;
+        };
+        if span.start != start {
+            return None;
+        }
+        parts.push(json!({"text": clean(text.get(start..span.end)?)}));
+        end = span.end;
+    }
+    (end == text.len() && !parts.is_empty()).then_some(parts)
+}
+
 fn build_task(
     task_id: &str,
     ctx: &str,
@@ -497,7 +537,7 @@ fn build_task(
     with_artifacts: bool,
 ) -> Option<Value> {
     let mut started = None;
-    let mut user = None;
+    let mut user: Option<(String, Option<crate::journal::A2aUserMessage>)> = None;
     let mut final_text: Option<String> = None;
     let mut fin: Option<(u128, String, Option<String>)> = None;
     let mut diag: Option<crate::provider::ProviderDiagnostic> = None;
@@ -507,8 +547,11 @@ fn build_task(
         match r {
             Record::RunStarted { run_id, .. } if run_id == task_id => started = Some(*ts),
             Record::UserMessage {
-                run_id, content, ..
-            } if run_id == task_id => user = Some(content.clone()),
+                run_id,
+                content,
+                a2a,
+                ..
+            } if run_id == task_id => user = Some((content.clone(), a2a.clone())),
             Record::AssistantMessage {
                 run_id,
                 content,
@@ -558,6 +601,11 @@ fn build_task(
                 r.starts_with("finish_reason=") || r.chars().all(|c| c.is_ascii_lowercase() || c == '_')
             });
             match status.as_str() {
+                "completed" if reason.as_deref().is_some_and(|r| r.starts_with("finish_reason=length")) => (
+                    *ts,
+                    status.clone(),
+                    Some("The provider stopped at its output limit; the answer may be truncated.".into()),
+                ),
                 "completed" => (*ts, status.clone(), None),
                 "cancelled" => (*ts, status.clone(), Some("The task was cancelled.".to_string())),
                 "timed_out" => (*ts, status.clone(), Some("The run exceeded its deadline.".into())),
@@ -574,6 +622,11 @@ fn build_task(
                     status.clone(),
                     Some(format!("The run stopped at a configured limit{}.", safe.map(|s| format!(" ({s})")).unwrap_or_default())),
                 ),
+                "blocked" if reason.as_deref() == Some(workboard::NOT_VERIFIED) => (
+                    *ts,
+                    status.clone(),
+                    Some("Workboard did not confirm a new evidence submission and any required independent approval. Delivery was not reported as complete.".into()),
+                ),
                 "blocked" => (
                     *ts,
                     status.clone(),
@@ -586,6 +639,9 @@ fn build_task(
                 ),
                 _ => {
                     let msg = match reason.as_deref() {
+                        Some(r) if r.contains("response_refusal") || r.contains("finish_reason=content_filter") => {
+                            "The provider withheld the response; no answer was produced.".to_string()
+                        }
                         Some(r) if r.starts_with("run interrupted") => "The run was interrupted before it finished; nothing was replayed.".to_string(),
                         // Typed diagnostic (new journals): kind and the HTTP
                         // status from the response line, nothing from prose.
@@ -626,12 +682,19 @@ fn build_task(
         if r.starts_with("finish_reason=") {
             task["metadata"]["soulsteads"]["reason"] = json!(r);
         }
+        if r == workboard::VERIFIED || r == workboard::NOT_VERIFIED {
+            task["metadata"]["soulsteads"]["workboardDeliveryVerified"] =
+                json!(r == workboard::VERIFIED && state == "TASK_STATE_COMPLETED");
+        }
     }
     if let Some(c) = &ctxlim {
         task["metadata"]["soulsteads"]["contextLimit"] = json!(c);
     }
     let completed = state == "TASK_STATE_COMPLETED";
-    let final_text = final_text.filter(|t| completed && !t.is_empty());
+    let leases = workboard::LeaseOutputFilter::from_records(recs);
+    let final_text = final_text
+        .filter(|t| completed && !t.is_empty())
+        .map(|t| leases.clean(t));
     if with_artifacts {
         if let Some(t) = &final_text {
             task["artifacts"] = json!([{"artifactId": format!("{task_id}-result"), "name": "result",
@@ -639,10 +702,24 @@ fn build_task(
         }
     }
     let mut hist = vec![];
-    if let Some(u) = user {
+    if let Some((u, a2a)) = user {
+        let parts = a2a
+            .as_ref()
+            .and_then(|m| {
+                user_history_parts(&u, &m.text_part_boundaries, |part| {
+                    leases.clean(part.to_owned())
+                })
+            })
+            .map(Value::Array)
+            .unwrap_or_else(|| json!([{"text": leases.clean(u)}]));
+        let message_id = a2a
+            .as_ref()
+            .and_then(|m| m.message_id.clone())
+            .map(|id| leases.clean(id))
+            .unwrap_or_else(|| format!("{task_id}-user"));
         hist.push(
-            json!({"messageId": format!("{task_id}-user"), "contextId": ctx, "taskId": task_id,
-            "role": "ROLE_USER", "parts": [{"text": u}]}),
+            json!({"messageId": message_id, "contextId": ctx, "taskId": task_id,
+            "role": "ROLE_USER", "parts": parts}),
         );
     }
     if let Some(t) = &final_text {
@@ -672,6 +749,7 @@ impl State {
         while reg.order.len() > self.cfg.max_tasks_retained {
             if let Some(old) = reg.order.pop_front() {
                 reg.index.remove(&old);
+                reg.evicted += 1;
             }
         }
     }
@@ -770,6 +848,8 @@ fn refused(e: &HarnessError) -> RpcErr {
 
 struct SendReq {
     text: String,
+    a2a_user_message: crate::journal::A2aUserMessage,
+    workboard: Option<workboard::Binding>,
     context_id: Option<String>,
     task_id: Option<String>,
     return_immediately: bool,
@@ -833,6 +913,7 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
         )
     };
     let mut text = String::new();
+    let mut text_part_boundaries = Vec::with_capacity(parts.len());
     for p in parts {
         let po = p
             .as_object()
@@ -855,7 +936,12 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
         if !text.is_empty() {
             text.push('\n');
         }
+        let start = text.len();
         text.push_str(t);
+        text_part_boundaries.push(crate::journal::A2aTextPartBoundary {
+            start,
+            end: text.len(),
+        });
     }
     let role_is_user = match m.get("role") {
         Some(Value::String(role)) => role == "ROLE_USER",
@@ -926,8 +1012,22 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
             .map(str::to_string)
     };
     let cfg = params.get("configuration").unwrap_or(&Value::Null);
+    let workboard = workboard::Binding::parse(
+        st.cfg.workboard.as_ref(),
+        m.get("metadata")
+            .and_then(|v| v["soulsteads"].get("workboard")),
+    )
+    .map_err(invalid)?;
     Ok(SendReq {
         text,
+        a2a_user_message: crate::journal::A2aUserMessage {
+            message_id: m
+                .get("messageId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            text_part_boundaries,
+        },
+        workboard,
         context_id: protojson_field(message, "contextId", "context_id")?
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -936,10 +1036,7 @@ fn parse_send(st: &State, params: &Value) -> Result<SendReq, RpcErr> {
         return_immediately: protojson_field(cfg, "returnImmediately", "return_immediately")?
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        history: cfg
-            .get("historyLength")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize),
+        history: history_length(cfg)?,
     })
 }
 
@@ -1134,6 +1231,8 @@ async fn execute(
     st: Arc<State>,
     entry: Arc<Entry>,
     text: String,
+    a2a_user_message: crate::journal::A2aUserMessage,
+    workboard: Option<workboard::Binding>,
     started: oneshot::Sender<String>,
 ) -> Result<RunOutcome, HarnessError> {
     let sink = Arc::new(EntrySink {
@@ -1163,6 +1262,24 @@ async fn execute(
                 mcp: host.clone(),
             },
         )?;
+        if let Some(binding) = &workboard {
+            let verified = tokio::time::timeout(
+                Duration::from_secs(
+                    st.cfg
+                        .request_timeout_secs
+                        .min(engine.policy.limits.deadline_secs),
+                ),
+                binding.admit(&engine, &entry.cancel),
+            )
+            .await
+            .unwrap_or(false);
+            if !verified || entry.cancel.is_cancelled() {
+                return Err(HarnessError::SessionInvalid(
+                    "Workboard issue and starting revision could not be verified".into(),
+                ));
+            }
+        }
+        engine.workboard = workboard;
         let mk = |session_id: Option<String>| RunRequest {
             task: text.clone(),
             session_id,
@@ -1170,21 +1287,14 @@ async fn execute(
             allow_instruction_change: false,
             allow_grants_change: false,
         };
-        // Neither fresh nor resumed A2A runs allow automatic compaction,
-        // including between active tool rounds. This engine belongs to the run.
-        if entry.fresh {
-            engine.policy.limits.auto_compact_bytes = 0;
-            engine
-                .run_new_session(entry.context_id.clone(), mk(None), entry.cancel.clone())
-                .await
+        let (resume, fresh) = if entry.fresh {
+            (None, Some(entry.context_id.clone()))
         } else {
-            engine
-                .run_without_auto_compaction(
-                    mk(Some(entry.context_id.clone())),
-                    entry.cancel.clone(),
-                )
-                .await
-        }
+            (Some(entry.context_id.clone()), None)
+        };
+        engine
+            .run_a2a(mk(resume), fresh, a2a_user_message, entry.cancel.clone())
+            .await
     }
     .await;
     if let Some(h) = &host {
@@ -1328,11 +1438,25 @@ async fn admit(st: &Arc<State>, req: &SendReq) -> Result<Admitted, RpcErr> {
         r.active_by_context.insert(ctx.clone(), entry.clone());
     }
     {
-        let (st2, e2, text) = (st.clone(), entry.clone(), req.text.clone());
+        let (st2, e2, text, a2a_user_message, workboard) = (
+            st.clone(),
+            entry.clone(),
+            req.text.clone(),
+            req.a2a_user_message.clone(),
+            req.workboard.clone(),
+        );
         let mut runs = st.runs.lock().unwrap();
         while runs.try_join_next().is_some() {}
         runs.spawn(async move {
-            let r = execute(st2.clone(), e2.clone(), text, started_tx).await;
+            let r = execute(
+                st2.clone(),
+                e2.clone(),
+                text,
+                a2a_user_message,
+                workboard,
+                started_tx,
+            )
+            .await;
             let task = {
                 // the task id is whatever the sink registered for this entry
                 let reg = st2.reg.lock().unwrap();
@@ -1348,7 +1472,12 @@ async fn admit(st: &Arc<State>, req: &SendReq) -> Result<Admitted, RpcErr> {
     let started = tokio::select! {
         biased;
         t = started_rx => t.ok(),
-        _ = tokio::time::sleep(Duration::from_secs(st.cfg.request_timeout_secs)) => None,
+        _ = tokio::time::sleep(Duration::from_secs(st.cfg.request_timeout_secs)) => {
+            if req.workboard.is_some() {
+                entry.cancel.cancel();
+            }
+            None
+        },
     };
     match started {
         Some(task_id) => Ok(Admitted { task_id, entry, rx }),
@@ -1406,13 +1535,13 @@ fn task_state_filter(value: &Value) -> Result<Option<&str>, RpcErr> {
     Err(invalid("status must be a string or integer enum value"))
 }
 
-fn opt_count(params: &Value, key: &str) -> Result<Option<usize>, RpcErr> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .map(|n| Some(n as usize))
-            .ok_or_else(|| invalid(format!("{key} must be a non-negative integer"))),
+fn history_length(params: &Value) -> Result<Option<usize>, RpcErr> {
+    match protojson_count(params, "historyLength", "history_length")? {
+        Some(n) if n > i32::MAX as u64 => Err(invalid(
+            "historyLength must be between 0 and 2147483647 inclusive",
+        )),
+        Some(n) => Ok(Some(n as usize)),
+        None => Ok(None),
     }
 }
 
@@ -1446,9 +1575,8 @@ fn protojson_count(
     }
 }
 
-/// Parse `YYYY-MM-DDTHH:MM:SS[.fff]Z` (UTC) into epoch milliseconds.
-fn parse_iso(s: &str) -> Option<u128> {
-    let s = s.strip_suffix('Z')?;
+/// Decode a ProtoJSON timestamp into epoch nanoseconds without losing fraction precision.
+fn parse_iso(s: &str) -> Option<i128> {
     let (date, time) = s.split_once('T')?;
     let mut d = date.split('-');
     let (y, m, dd): (i64, i64, i64) = (
@@ -1456,25 +1584,136 @@ fn parse_iso(s: &str) -> Option<u128> {
         d.next()?.parse().ok()?,
         d.next()?.parse().ok()?,
     );
-    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
-    let mut t = hms.split(':');
-    let (h, mi, se): (i64, i64, i64) = (
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
-    );
-    let ms: i64 = format!("{frac:0<3}")[..3].parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&dd) || h > 23 || mi > 59 || se > 60 {
+    if date.len() != 10
+        || date.as_bytes()[4] != b'-'
+        || date.as_bytes()[7] != b'-'
+        || !date
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+        || d.next().is_some()
+        || y > 9999
+        || !(1..=12).contains(&m)
+    {
         return None;
     }
-    let y2 = if m <= 2 { y - 1 } else { y };
+    let (clock, offset_seconds) = if let Some(clock) = time.strip_suffix('Z') {
+        (clock, 0_i64)
+    } else {
+        let split = time.char_indices().find(|(_, c)| *c == '+' || *c == '-')?;
+        let (clock, offset) = time.split_at(split.0);
+        let sign = if split.1 == '+' { 1_i64 } else { -1_i64 };
+        let offset = &offset[1..];
+        let (oh, om) = offset.split_once(':')?;
+        if oh.len() != 2
+            || om.len() != 2
+            || !oh.bytes().all(|b| b.is_ascii_digit())
+            || !om.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let (oh, om): (i64, i64) = (oh.parse().ok()?, om.parse().ok()?);
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        (clock, sign * (oh * 3600 + om * 60))
+    };
+    let (clock, fraction) = match clock.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (clock, None),
+    };
+    let fraction_nanos: i128 = match fraction {
+        None => 0,
+        Some("") => return None,
+        Some(fraction) => {
+            if fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            format!("{fraction:0<9}").parse().ok()?
+        }
+    };
+    let mut t = clock.split(':');
+    let (hs, mis, ses) = (t.next()?, t.next()?, t.next()?);
+    if hs.len() != 2 || mis.len() != 2 || ses.len() != 2 || t.next().is_some() {
+        return None;
+    }
+    let (h, mi, se): (i64, i64, i64) = (hs.parse().ok()?, mis.parse().ok()?, ses.parse().ok()?);
+    if !hs.bytes().all(|b| b.is_ascii_digit())
+        || !mis.bytes().all(|b| b.is_ascii_digit())
+        || !ses.bytes().all(|b| b.is_ascii_digit())
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=59).contains(&se)
+    {
+        return None;
+    }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if dd < 1 || dd > month_days[(m - 1) as usize] {
+        return None;
+    }
+    // Gregorian calendar date to days since 1970-01-01.
+    let y2 = y - i64::from(m <= 2);
     let era = y2.div_euclid(400);
     let yoe = y2.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + dd - 1;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + dd - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let total = ((days * 86_400 + h * 3600 + mi * 60 + se) * 1000 + ms) as i128;
-    u128::try_from(total).ok()
+    let seconds = days * 86_400 + h * 3600 + mi * 60 + se - offset_seconds;
+    // google.protobuf.Timestamp spans 0001-01-01T00:00:00Z .. 9999-12-31T23:59:59Z
+    // after the offset is applied.
+    if !(-62_135_596_800..=253_402_300_799).contains(&seconds) {
+        return None;
+    }
+    Some(i128::from(seconds) * 1_000_000_000 + fraction_nanos)
+}
+
+#[cfg(test)]
+mod list_task_timestamp_tests {
+    use super::parse_iso;
+
+    #[test]
+    fn protojson_offsets_preserve_nanoseconds_and_normalized_utc_limits() {
+        let utc = parse_iso("2026-12-08T03:07:04.123456789Z").unwrap();
+        assert_eq!(parse_iso("2026-12-07T20:07:04.123456789-07:00"), Some(utc));
+        assert_eq!(parse_iso("2026-12-08T08:37:04.123456789+05:30"), Some(utc));
+        assert_eq!(parse_iso("2026-12-08T03:07:04.123456790Z"), Some(utc + 1));
+        assert_eq!(
+            parse_iso("2026-12-08T03:07:04.1Z"),
+            parse_iso("2026-12-08T03:07:04.100000000Z")
+        );
+
+        let first = Some(-62_135_596_800i128 * 1_000_000_000);
+        let last = Some(253_402_300_799i128 * 1_000_000_000 + 999_999_999);
+        assert_eq!(parse_iso("0001-01-01T00:00:00Z"), first);
+        assert_eq!(parse_iso("0000-12-31T23:59:00-00:01"), first);
+        assert_eq!(parse_iso("9999-12-31T23:59:59.999999999Z"), last);
+        for malformed in [
+            "2026-12-08T03:07:04.Z",
+            "2026-12-08T03:07:04+01:+1",
+            "2026-12-08T03:07:04+01:-1",
+            "2026-12-08T03:07:04+1:00",
+            "2026-12-08T03:07:04-+1:00",
+            "0000-12-31T23:59:00Z",
+            "0001-01-01T00:00:00+00:01",
+            "9999-12-31T23:59:59-00:01",
+        ] {
+            assert_eq!(parse_iso(malformed), None, "{malformed}");
+        }
+    }
 }
 
 fn get_task(st: &State, params: &Value) -> Result<Value, RpcErr> {
@@ -1483,7 +1722,7 @@ fn get_task(st: &State, params: &Value) -> Result<Value, RpcErr> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid("id is required"))?;
-    let history = opt_count(params, "historyLength")?;
+    let history = history_length(params)?;
     st.task_json(id, history, true)
         .map_err(internal)?
         .ok_or_else(|| {
@@ -1501,14 +1740,13 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
             )))
         }
     };
-    let offset = match params.get("pageToken").and_then(Value::as_str) {
-        None | Some("") => 0,
-        Some(t) => t
-            .strip_prefix('p')
-            .and_then(|n| n.parse::<usize>().ok())
-            .ok_or_else(|| invalid("pageToken is not a token issued by this server"))?,
+    let token = match protojson_field(params, "pageToken", "page_token")? {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value.is_empty() => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return Err(invalid("pageToken must be a string")),
     };
-    let history = opt_count(params, "historyLength")?;
+    let history = history_length(params)?;
     let want_state = match params.get("status") {
         None | Some(Value::Null) => None,
         Some(value) => task_state_filter(value)?,
@@ -1516,20 +1754,55 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
     let want_ctx = protojson_field(params, "contextId", "context_id")?
         .and_then(Value::as_str)
         .filter(|c| !c.is_empty());
-    let after = match params.get("statusTimestampAfter").and_then(Value::as_str) {
-        None => None,
-        Some(s) => Some(
+    let after = match protojson_field(params, "statusTimestampAfter", "status_timestamp_after")? {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(
             parse_iso(s)
-                .ok_or_else(|| invalid("statusTimestampAfter must be an ISO 8601 UTC timestamp"))?,
+                .ok_or_else(|| invalid("statusTimestampAfter must be a ProtoJSON timestamp"))?,
         ),
+        Some(_) => return Err(invalid("statusTimestampAfter must be a timestamp string")),
     };
     let artifacts = protojson_field(params, "includeArtifacts", "include_artifacts")?
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // newest first
-    let ids: Vec<String> = st.reg.lock().unwrap().order.iter().rev().cloned().collect();
+    let scope = json!([want_ctx, want_state, after.map(|a| a.to_string())]);
+    let fingerprint = crate::instructions::sha256_hex(scope.to_string().as_bytes());
+    let cursor: Option<(Option<i128>, u128)> = token
+        .map(|value| {
+            let bad = || invalid("invalid pageToken; restart ListTasks without a token");
+            // Only the token protocol's bounded textual fields are accepted.
+            if value.len() > 192 {
+                return Err(bad());
+            }
+            let mut fields = value.split(':');
+            let epoch = fields.next().ok_or_else(bad)?;
+            let scope = fields.next().ok_or_else(bad)?;
+            let timestamp = fields.next().ok_or_else(bad)?;
+            let sequence = fields.next().ok_or_else(bad)?;
+            if fields.next().is_some()
+                || uuid::Uuid::parse_str(epoch).ok() != Some(st.cursor_epoch)
+                || scope != fingerprint
+            {
+                return Err(bad());
+            }
+            let timestamp = if timestamp == "-" {
+                None
+            } else {
+                Some(timestamp.parse::<i128>().map_err(|_| bad())?)
+            };
+            Ok((timestamp, sequence.parse::<u128>().map_err(|_| bad())?))
+        })
+        .transpose()?;
+    let ids: Vec<_> = {
+        let reg = st.reg.lock().unwrap();
+        reg.order
+            .iter()
+            .enumerate()
+            .map(|(offset, id)| (reg.evicted + offset as u128, id.clone()))
+            .collect()
+    };
     let mut matched = vec![];
-    for id in ids {
+    for (sequence, id) in ids {
         let Some(task) = st.task_json(&id, history, artifacts).map_err(internal)? else {
             continue;
         };
@@ -1539,24 +1812,33 @@ fn list_tasks(st: &State, params: &Value) -> Result<Value, RpcErr> {
         if want_state.is_some_and(|s| task["status"]["state"] != s) {
             continue;
         }
-        if let Some(a) = after {
-            let ts = task["status"]["timestamp"]
-                .as_str()
-                .and_then(parse_iso)
-                .unwrap_or(0);
-            if ts < a {
-                continue;
-            }
+        let timestamp = task["status"]["timestamp"].as_str().and_then(parse_iso);
+        if after.is_some_and(|a| timestamp.is_none_or(|ts| ts < a)) {
+            continue;
         }
-        matched.push(task);
+        matched.push(((timestamp, sequence), task));
     }
     let total = matched.len();
-    let page: Vec<Value> = matched.into_iter().skip(offset).take(page_size).collect();
-    let next = if offset + page.len() < total {
-        format!("p{}", offset + page.len())
-    } else {
-        String::new()
+    // Live keyset walk: retain only entries strictly after the original
+    // boundary. Later arrivals or updates ahead of it appear on a fresh walk.
+    if let Some(boundary) = cursor {
+        matched.retain(|(key, _)| *key < boundary);
+    }
+    matched.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(*key));
+    let mut page_items: Vec<_> = matched.into_iter().take(page_size + 1).collect();
+    let has_more = page_items.len() > page_size;
+    page_items.truncate(page_size);
+    let next = match (has_more, page_items.last()) {
+        (true, Some(((timestamp, sequence), _))) => {
+            let timestamp = timestamp.map_or_else(|| "-".into(), |ts| ts.to_string());
+            format!(
+                "{}:{fingerprint}:{timestamp}:{sequence}",
+                st.cursor_epoch.simple()
+            )
+        }
+        _ => String::new(),
     };
+    let page: Vec<Value> = page_items.into_iter().map(|(_, task)| task).collect();
     Ok(json!({"tasks": page, "nextPageToken": next, "pageSize": page_size, "totalSize": total}))
 }
 
@@ -1605,18 +1887,41 @@ async fn cancel_task(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> {
 async fn send_message(st: &Arc<State>, params: &Value) -> Result<Value, RpcErr> {
     let req = parse_send(st, params)?;
     let adm = admit(st, &req).await?;
-    if !req.return_immediately {
+    let wait_expired = if req.return_immediately {
+        false
+    } else {
         let mut done = adm.entry.done.subscribe();
-        let _ = tokio::time::timeout(
+        let expired = tokio::time::timeout(
             Duration::from_secs(st.cfg.request_timeout_secs),
             done.wait_for(|d| *d),
         )
-        .await;
-    }
+        .await
+        .is_err();
+        expired
+    };
     let task = st
         .task_json(&adm.task_id, req.history, true)
         .map_err(internal)?
         .ok_or_else(|| rerr(E_INTERNAL, "INTERNAL", "task vanished"))?;
+    // A terminal snapshot may already be durable even if the completion
+    // notification raced the wait deadline. Return that normal result.
+    if wait_expired
+        && !task["status"]["state"].as_str().is_some_and(|state| {
+            is_terminal(state)
+                || matches!(
+                    state,
+                    "TASK_STATE_INPUT_REQUIRED" | "TASK_STATE_AUTH_REQUIRED"
+                )
+        })
+    {
+        return Err(rerr(
+            E_SERVER,
+            BLOCKING_WAIT_TIMEOUT,
+            "The blocking wait expired after task admission. Use GetTask with the returned taskId; do not resubmit.",
+        )
+        .meta("taskId", adm.task_id)
+        .meta("contextId", adm.entry.context_id.clone()));
+    }
     Ok(json!({"task": task}))
 }
 
@@ -1766,6 +2071,7 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         store,
         markers,
         reg: Mutex::new(Registry::default()),
+        cursor_epoch: uuid::Uuid::new_v4(),
         runs: Mutex::new(tokio::task::JoinSet::new()),
         streams: AtomicUsize::new(0),
         contexts: AtomicUsize::new(0),
@@ -1792,4 +2098,162 @@ pub async fn start(loaded: Loaded, home: PathBuf) -> Result<A2aServer, HarnessEr
         root,
         join: Mutex::new(Some(join)),
     })
+}
+
+#[cfg(test)]
+mod user_history_tests {
+    use super::*;
+    use crate::journal::A2aTextPartBoundary;
+
+    fn project(text: &str, spans: &[(usize, usize)]) -> Option<Vec<Value>> {
+        let spans: Vec<_> = spans
+            .iter()
+            .map(|&(start, end)| A2aTextPartBoundary { start, end })
+            .collect();
+        user_history_parts(text, &spans, str::to_owned)
+    }
+
+    #[test]
+    fn history_requires_the_exact_separator_order_and_coverage() {
+        for spans in [
+            vec![(0, 2), (4, 6)],
+            vec![(2, 6), (0, 2)],
+            vec![(0, 2), (0, 6)],
+            vec![(0, 2), (3, 5)],
+            vec![(1, 6)],
+            vec![(0, 1), (3, 6)],
+            vec![(0, 2), (3, 7)],
+            vec![],
+        ] {
+            assert!(project("é\nabc", &spans).is_none(), "{spans:?}");
+        }
+        assert!(project("éxabc", &[(0, 2), (3, 6)]).is_none());
+    }
+
+    #[test]
+    fn history_preserves_empty_parts_unicode_and_embedded_newlines() {
+        let text = "é\n\n\na\n\n";
+        let spans = [(0, 0), (0, 0), (0, 3), (4, 4), (5, 7), (8, 8)];
+        assert_eq!(
+            project(text, &spans).unwrap(),
+            ["", "", "é\n", "", "a\n", ""].map(|part| json!({"text": part}))
+        );
+        assert_eq!(project("", &[(0, 0)]).unwrap(), [json!({"text": ""})]);
+        assert!(project("", &[]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod workboard_output_tests {
+    use super::*;
+
+    #[test]
+    fn workboard_lease_is_hidden_in_a2a_artifact_and_history() {
+        let run = "test-run".to_string();
+        let token = uuid::Uuid::new_v4().to_string();
+        let unrelated_id = uuid::Uuid::new_v4().to_string();
+        let records = vec![
+            (
+                1,
+                Record::RunStarted {
+                    run_id: run.clone(),
+                    system_sha256: String::new(),
+                },
+            ),
+            (
+                2,
+                Record::ToolAttempt {
+                    run_id: run.clone(),
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    name: "mcp__board__workboard_execute".into(),
+                    arguments: json!({"op":"issue_claim","key":"DEMO-1"}).to_string(),
+                    effect: "unknown".into(),
+                    check_id: None,
+                },
+            ),
+            (
+                3,
+                Record::ToolResult {
+                    run_id: run.clone(),
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    status: "ok".into(),
+                    content: format!(
+                        "{}\n[structuredContent] {{}}",
+                        json!({"claimed":{"key":"DEMO-1","lease":{"token":token,"expires_at":1}}})
+                    ),
+                    truncated: false,
+                    check_id: None,
+                },
+            ),
+            (
+                4,
+                Record::AssistantMessage {
+                    run_id: run.clone(),
+                    content: Some(format!("Lease {token}; report {unrelated_id}")),
+                    tool_calls: vec![],
+                    attempt_ids: vec![],
+                    check_id: None,
+                },
+            ),
+            (
+                5,
+                Record::RunFinished {
+                    run_id: run.clone(),
+                    status: "completed".into(),
+                    reason: None,
+                    provider_failure: None,
+                    context_limit: None,
+                },
+            ),
+        ];
+        let task = build_task(&run, "context", &records, false, None, true).unwrap();
+        assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED");
+        for field in ["artifacts", "history"] {
+            let public = task[field].to_string();
+            assert!(
+                !public.contains(&token),
+                "workboard lease escaped into {field}"
+            );
+            assert!(public.contains(&unrelated_id));
+            assert!(public.contains("[redacted Workboard lease]"));
+        }
+    }
+
+    #[test]
+    fn workboard_event_arrays_do_not_hide_normal_a2a_text() {
+        let run_id = "test-run".to_owned();
+        let records = vec![
+            (
+                1,
+                Record::ToolAttempt {
+                    run_id: run_id.clone(),
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    name: "mcp__board__workboard_execute".into(),
+                    arguments: json!({"op":"events","key":"DEMO-1"}).to_string(),
+                    effect: "unknown".into(),
+                    check_id: None,
+                },
+            ),
+            (
+                2,
+                Record::ToolResult {
+                    run_id,
+                    attempt_id: "attempt".into(),
+                    call_id: "call".into(),
+                    status: "ok".into(),
+                    content: "[]\n[structuredContent] {\"result\":[]}".into(),
+                    truncated: false,
+                    check_id: None,
+                },
+            ),
+        ];
+        let filter = workboard::LeaseOutputFilter::from_records(&records);
+        assert_eq!(
+            filter.clean("No issue events yet.".into()),
+            "No issue events yet."
+        );
+    }
 }

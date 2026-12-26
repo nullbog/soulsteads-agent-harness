@@ -84,15 +84,8 @@ fn wait_requests(srv: &FakeServer, n: usize) {
 }
 
 fn pid_alive(pid: i32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(s) => {
-            let st = s.rsplit(')').next().unwrap_or("").trim_start();
-            !st.starts_with('Z') && !st.starts_with('X')
-        }
-        Err(_) => false,
-    }
+    common::process_state(pid as i32).is_some_and(common::live_state)
 }
-
 fn slow(body: String, ms: u64) -> Step {
     Step {
         delay_ms: ms,
@@ -347,19 +340,8 @@ fn slow_mcp_toml(name: &str, pidfile: &std::path::Path) -> String {
 }
 
 fn group_alive(pgid: i32) -> bool {
-    // Any live (non-zombie) process whose process group is `pgid`.
-    std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
-            return false;
-        };
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
-            let rest = s.rsplit(')').next().unwrap_or("");
-            let f: Vec<&str> = rest.split_whitespace().collect();
-            f.len() > 2 && !f[0].starts_with('Z') && f[2] == pgid.to_string()
-        })
-    })
+    common::live_group_members(pgid) > 0
 }
-
 /// Kill ONLY a fixture group the test owns (after the assertions recorded
 /// the adverse result), so a failing run leaves nothing behind.
 fn reap_fixture_group(pgid: i32) {
@@ -439,4 +421,163 @@ async fn ctrl_c_during_startup_cleans_up_the_connecting_mcp_server_and_exits_130
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_during_startup_also_cleans_up_an_already_connected_earlier_server() {
     startup_signal("-TERM", 143, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_kills_later_stdio_groups_when_graceful_shutdown_times_out() {
+    let d = tempfile::tempdir().unwrap();
+    let srv = start(vec![slow(text_body("late"), 30_000)]).await;
+    let pidfiles: Vec<_> = (0..4).map(|n| d.path().join(format!("{n}.pid"))).collect();
+    let toml = pidfiles
+        .iter()
+        .enumerate()
+        .map(|(n, path)| {
+            // After protocol stdin closes, the wrapper still refuses to exit.
+            mcp_toml(path)
+                .replace("name = \"t\"", &format!("name = \"stubborn{n}\""))
+                .replace("echo $$", "trap '' TERM; echo $$")
+        })
+        .collect::<String>();
+    let mut setup = Setup::new(d.path(), &srv.url);
+    setup.extra_toml = &toml;
+    let child = spawn(&setup.config_path(), &setup.home(), b"turn one\n");
+    let groups: Vec<_> = pidfiles.iter().map(|path| read_pid(path)).collect();
+    let result = std::panic::catch_unwind(|| {
+        wait_requests(&srv, 1);
+        signal(&child, "-TERM");
+        let (code, err) = wait_exit(child, 16);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while groups.iter().copied().any(group_alive) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survivors: Vec<_> = groups
+            .iter()
+            .copied()
+            .filter(|&pid| group_alive(pid))
+            .collect();
+        assert_eq!(code, Some(143), "{err}");
+        assert!(
+            err.contains("MCP shutdown did not finish within 10s"),
+            "{err}"
+        );
+        assert!(
+            survivors.is_empty(),
+            "live MCP groups after exit: {survivors:?}"
+        );
+    });
+    for group in groups {
+        reap_fixture_group(group);
+    }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_stop_cancels_only_current_turn_and_never_reaches_model_or_journal() {
+    let d = tempfile::tempdir().unwrap();
+    let (srv, started, _release) = start_with_response_gate(
+        vec![
+            ok(text_body("late cancelled answer")),
+            ok(text_body("second answer")),
+        ],
+        0,
+    )
+    .await;
+    let s = Setup::new(d.path(), &srv.url);
+    // Idle /stop is harmless, and sending /stop while the model is gated
+    // must unblock the second turn without the provider releasing the first.
+    let mut child = spawn(&s.config_path(), &s.home(), b"/stop\nturn one\n");
+    tokio::time::timeout(Duration::from_secs(10), started)
+        .await
+        .unwrap()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"/stop\nturn two\n")
+        .unwrap();
+    wait_requests(&srv, 2);
+    child.stdin.as_mut().unwrap().write_all(b"/exit\n").unwrap();
+    let (code, err) = wait_exit(child, 10);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("[stop] no turn is running"), "{err}");
+    assert!(
+        err.contains("[cancelled]") && err.contains("[completed]"),
+        "{err}"
+    );
+    assert!(srv
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| !r.contains("/stop")));
+    let sid = err
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("session: "))
+        .unwrap();
+    let raw = std::fs::read_to_string(s.session_path(sid)).unwrap();
+    assert!(!raw.contains("/stop"), "{raw}");
+    assert!(raw.contains("turn one") && raw.contains("turn two"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_stop_cancels_when_typeahead_is_full() {
+    let d = tempfile::tempdir().unwrap();
+    let mut steps = vec![ok(text_body("first response stays gated"))];
+    steps.extend((0..8).map(|_| ok(text_body("followup response"))));
+    let (srv, started, release) = start_with_response_gate(steps, 0).await;
+    let s = Setup::new(d.path(), &srv.url);
+    let mut child = spawn(&s.config_path(), &s.home(), b"first prompt\n");
+    tokio::time::timeout(Duration::from_secs(10), started)
+        .await
+        .unwrap()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"queued-0\nqueued-1\nqueued-2\nqueued-3\nqueued-4\nqueued-5\nqueued-6\nqueued-7\noverflow-marker\n/stop\n")
+        .unwrap();
+
+    // The initial provider response stays gated even as the queued turns run.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while srv.requests.lock().unwrap().len() < 9 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let observed = srv.requests.lock().unwrap().len();
+    if observed != 9 {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "the active turn did not cancel and drain its eight queued lines: {observed} requests"
+        );
+    }
+    child.stdin.as_mut().unwrap().write_all(b"/exit\n").unwrap();
+    let (code, err) = wait_exit(child, 10);
+    drop(release);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(err.matches("[cancelled]").count(), 1, "{err}");
+    assert_eq!(err.matches("[completed]").count(), 8, "{err}");
+    assert!(err.contains("input queue full"), "{err}");
+    let wire = srv.requests.lock().unwrap();
+    for (i, req) in wire.iter().enumerate().skip(1) {
+        let req: serde_json::Value = serde_json::from_str(req).unwrap();
+        assert_eq!(
+            req["messages"].as_array().unwrap().last().unwrap()["content"],
+            format!("queued-{}", i - 1)
+        );
+    }
+    assert!(wire
+        .iter()
+        .all(|r| !r.contains("/stop") && !r.contains("overflow-marker")));
+    let sid = err
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("session: "))
+        .unwrap();
+    let journal = std::fs::read_to_string(s.session_path(sid)).unwrap();
+    assert!(!journal.contains("/stop") && !journal.contains("overflow-marker"));
 }

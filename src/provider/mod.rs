@@ -2,8 +2,8 @@
 
 mod openai;
 mod responses;
-pub(crate) mod strands;
 
+pub(crate) use openai::endpoint_hash;
 pub use openai::{OfflineIdentity, OpenAiCompat};
 
 pub use crate::error::RouterErrorCategory;
@@ -17,9 +17,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
-pub(crate) fn from_config(cfg: &ProviderConfig) -> Result<Arc<dyn Provider>, HarnessError> {
+pub(crate) fn from_config(
+    cfg: &ProviderConfig,
+    memory_enabled: bool,
+) -> Result<Arc<dyn Provider>, HarnessError> {
     match cfg.kind()? {
-        ProviderKind::ChatCompletions => Ok(Arc::new(OpenAiCompat::from_config(cfg)?)),
+        ProviderKind::ChatCompletions => Ok(Arc::new(OpenAiCompat::from_config_for_memory(
+            cfg,
+            memory_enabled,
+        )?)),
         ProviderKind::Responses => Ok(Arc::new(responses::Responses::from_config(cfg)?)),
     }
 }
@@ -67,6 +73,8 @@ pub struct ToolDef {
 
 #[derive(Debug, Clone)]
 pub struct ModelRequest {
+    /// Requested reasoning effort; an adapter must map the level or reject.
+    pub reasoning_effort: Option<crate::reasoning::ReasoningEffort>,
     /// Explicit per-request output cap; adapters must enforce it or refuse.
     pub max_output_tokens: Option<u32>,
     pub messages: Vec<Message>,
@@ -77,10 +85,34 @@ pub struct ModelRequest {
     pub max_response_bytes: usize,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+/// Optional breakdowns of reported prompt/completion tokens, not additional tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct UsageDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_output_tokens: Option<u64>,
+}
+
+impl UsageDetails {
+    pub fn is_empty(&self) -> bool {
+        self.cached_input_tokens.is_none() && self.reasoning_output_tokens.is_none()
+    }
+
+    pub(crate) fn from_wire(value: &Value, input: &str, output: &str) -> Self {
+        Self {
+            cached_input_tokens: value[input]["cached_tokens"].as_u64(),
+            reasoning_output_tokens: value[output]["reasoning_tokens"].as_u64(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Usage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "UsageDetails::is_empty")]
+    pub details: UsageDetails,
 }
 
 #[derive(Debug, Clone)]
@@ -112,14 +144,76 @@ pub struct Capabilities {
 /// keeps it higher-ranked over the fragment's lifetime).
 pub type OnText<'a> = dyn Fn(&str) + Send + Sync + 'a;
 
+/// Transport-local material for one working run, never serialized or logged.
+pub struct WorkingRun {
+    responses: responses::replay::State,
+}
+
+impl WorkingRun {
+    pub(crate) fn new() -> Self {
+        Self {
+            responses: responses::replay::State::default(),
+        }
+    }
+
+    pub(crate) fn requires_tool_history(&self) -> bool {
+        self.responses.bytes() != 0
+    }
+
+    pub(crate) fn message_budget(&self, max: usize) -> usize {
+        if max == 0 {
+            0
+        } else {
+            max.saturating_sub(self.responses.bytes()).max(1)
+        }
+    }
+}
+
+// The engine scopes this to a single provider future. No retry metadata escapes
+// into public diagnostics or another in-flight request.
+tokio::task_local! {
+    static ROUTER_ADMISSION_DELAY: std::cell::Cell<Option<std::time::Duration>>;
+}
+
+pub(crate) async fn capture_router_admission_delay<T>(
+    attempt: impl std::future::Future<Output = T>,
+) -> (T, Option<std::time::Duration>) {
+    ROUTER_ADMISSION_DELAY
+        .scope(std::cell::Cell::new(None), async {
+            let result = attempt.await;
+            (result, ROUTER_ADMISSION_DELAY.with(std::cell::Cell::take))
+        })
+        .await
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn capabilities(&self) -> Capabilities;
     fn model(&self) -> &str;
+    /// Operator-declared policy for the working model, if supported.
+    fn reasoning_policy(&self) -> Option<&crate::reasoning::ReasoningPolicy> {
+        None
+    }
     /// Stable identity of the endpoint as a hex SHA-256 of a normalised base
     /// URL. Never includes credentials (userinfo, query and fragment are
     /// stripped before hashing). Recorded in the journal and compared on resume.
     fn endpoint_id(&self) -> String;
+
+    /// A stateful wire continuation must not resend an interrupted request.
+    fn allows_interrupted_stream_retry(&self) -> bool {
+        true
+    }
+
+    /// Working-run dispatch; other provider calls never see this state.
+    async fn complete_working(
+        &self,
+        req: &ModelRequest,
+        on_text: &OnText<'_>,
+        _run: &mut WorkingRun,
+    ) -> Result<ModelResponse, HarnessError> {
+        self.complete_streaming(req, on_text).await
+    }
+
     /// Cancellation/deadline are applied by the engine by dropping this future.
     async fn complete(&self, req: &ModelRequest) -> Result<ModelResponse, HarnessError>;
 

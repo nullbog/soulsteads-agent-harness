@@ -152,6 +152,346 @@ async fn missing_or_wrong_credentials_are_refused_and_no_engine_work_happens() {
 }
 
 #[tokio::test]
+async fn content_filtered_answer_fails_a2a_without_publishing_an_artifact() {
+    let d = tempfile::tempdir().unwrap();
+    let response = json!({"choices":[{"message":{"role":"assistant","content":null},"finish_reason":"content_filter"}]});
+    let fake = start(vec![ok(response.to_string())]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let (status, body) = t
+        .rpc("SendMessage", json!({"message": user_msg("status?")}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let task = &body["result"]["task"];
+    assert_eq!(task["status"]["state"], "TASK_STATE_FAILED", "{body}");
+    assert!(
+        task["status"]["message"]["parts"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("withheld"),
+        "{body}"
+    );
+    assert!(
+        task.get("artifacts").is_none(),
+        "filtered output was published: {body}"
+    );
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn partial_length_answer_has_standard_a2a_warning_and_remains_available() {
+    let d = tempfile::tempdir().unwrap();
+    let response = json!({"choices":[{"message":{"role":"assistant","content":"The sample notebook is"},"finish_reason":"length"}]});
+    let fake = start(vec![ok(response.to_string())]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let (status, body) = t
+        .rpc("SendMessage", json!({"message": user_msg("status?")}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let task = &body["result"]["task"];
+    assert_eq!(task["status"]["state"], "TASK_STATE_COMPLETED", "{body}");
+    assert!(
+        task["status"]["message"]["parts"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("truncated"),
+        "{body}"
+    );
+    assert_eq!(
+        task["artifacts"][0]["parts"][0]["text"],
+        "The sample notebook is"
+    );
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn streamed_terminal_outcomes_remain_distinct_after_a2a_restart() {
+    let d = tempfile::tempdir().unwrap();
+    let chunk = |delta: Value, finish: Option<&str>| json!({"model":"fake-served","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+    let partial = "The sample notebook is";
+    let response = |finish| {
+        ok(sse(&[
+            chunk(json!({"role":"assistant","content":partial}), None),
+            chunk(json!({}), Some(finish)),
+        ]))
+    };
+    let fake = start(vec![
+        response("content_filter"),
+        response("length"),
+        response("stop"),
+        ok(sse(&[
+            chunk(
+                json!({"role":"assistant","refusal":"synthetic private refusal"}),
+                None,
+            ),
+            chunk(json!({}), Some("stop")),
+        ])),
+    ])
+    .await;
+    let mut setup = Setup::new(d.path(), &fake.url);
+    setup.provider_extra = "stream = true";
+    setup.tools = &[];
+    let t = start_with(&mut setup, "").await;
+    let mut tasks = Vec::new();
+    for (finish, expected_state, note) in [
+        ("content_filter", "TASK_STATE_FAILED", Some("withheld")),
+        ("length", "TASK_STATE_COMPLETED", Some("truncated")),
+        ("stop", "TASK_STATE_COMPLETED", None),
+        ("refusal", "TASK_STATE_FAILED", Some("withheld")),
+    ] {
+        let (_, sent) = t
+            .rpc("SendMessage", json!({"message":user_msg("notebook status?"),"configuration":{"returnImmediately":false,"historyLength":0}}))
+            .await;
+        let task = &sent["result"]["task"];
+        assert_eq!(task["status"]["state"], expected_state, "{sent}");
+        if let Some(note) = note {
+            assert!(
+                task["status"]["message"]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(note),
+                "{sent}"
+            );
+        } else {
+            assert!(task["status"].get("message").is_none(), "{sent}");
+        }
+        if expected_state == "TASK_STATE_FAILED" {
+            assert!(task.get("artifacts").is_none(), "{sent}");
+            assert!(!sent.to_string().contains(partial), "{finish}: {sent}");
+            assert!(
+                !sent.to_string().contains("synthetic private refusal"),
+                "{sent}"
+            );
+        } else {
+            assert_eq!(task["artifacts"][0]["parts"][0]["text"], partial, "{sent}");
+        }
+        let (_, readback) = t
+            .rpc("GetTask", json!({"id":task["id"],"historyLength":0}))
+            .await;
+        assert_eq!(readback["result"], *task, "{finish}");
+        tasks.push(task.clone());
+    }
+    assert_eq!(fake.requests.lock().unwrap().len(), tasks.len());
+    t.srv.shutdown().await;
+    let restarted = start_with(&mut setup, "").await;
+    for task in &tasks {
+        let (_, readback) = restarted
+            .rpc("GetTask", json!({"id":task["id"],"historyLength":0}))
+            .await;
+        assert_eq!(readback["result"], *task, "{readback}");
+    }
+    assert_eq!(fake.requests.lock().unwrap().len(), tasks.len());
+    restarted.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn workboard_binding_is_not_silently_ignored_when_unconfigured() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![ok(text_body("claimed done"))]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let mut msg = user_msg("complete this issue");
+    msg["metadata"]["soulsteads"]["workboard"] = json!({"issueKey":"DEMO-1","afterRevision":1});
+    let (_, reply) = t.rpc("SendMessage", json!({"message":msg})).await;
+    assert_eq!(reply["error"]["code"], -32602);
+    assert!(fake.requests.lock().unwrap().is_empty());
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn workboard_binding_checks_live_evidence_and_matching_approval() {
+    use rmcp::model::*;
+    use rmcp::service::{RequestContext, RoleServer};
+    use rmcp::transport::streamable_http_server::{
+        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Board {
+        final_issue: Value,
+        calls: Arc<Mutex<Vec<Value>>>,
+        read_started: Arc<tokio::sync::Notify>,
+        hold_final_read: bool,
+    }
+    impl rmcp::ServerHandler for Board {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+                .with_server_info(Implementation::new("fixture-workboard", "0.1"))
+        }
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, ErrorData> {
+            let schema = json!({"type":"object"}).as_object().unwrap().clone();
+            Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                "workboard_execute",
+                "Fixture Workboard",
+                Arc::new(schema),
+            )]))
+        }
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, ErrorData> {
+            assert_eq!(request.name.as_ref(), "workboard_execute");
+            let first = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(json!(request.arguments));
+                calls.len() == 1
+            };
+            let issue = if first {
+                json!({"project":"DEMO","key":"DEMO-1","revision":4,"state":"in_progress"})
+            } else {
+                if self.hold_final_read {
+                    self.read_started.notify_one();
+                    // Fail with a successful snapshot if the listener waits
+                    // instead of honoring cancellation during the board read.
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                }
+                self.final_issue.clone()
+            };
+            Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                ContentBlock::text(json!({"issue":issue}).to_string()),
+            ])))
+        }
+    }
+
+    for (approval, mutation, verified) in [
+        (false, "none", false),
+        (false, "unreviewed", true),
+        (true, "unreviewed", false),
+        (true, "approved", true),
+        (true, "wrong_submission", false),
+        (true, "self_review", false),
+        (true, "stale", false),
+        (true, "wrong_issue", false),
+        (true, "empty_evidence", false),
+        (true, "stale_baseline", false),
+        (false, "rejected_review", false),
+        (true, "cancel_read", false),
+    ] {
+        let mut issue = json!({"project":"DEMO","key":"DEMO-1","revision":6,"state":"in_review",
+            "assignee":"fixture-worker", "submission":{"id":"new-submission","actor":"fixture-worker",
+                "revision":5,"evidence":[{"reference":"test://result","summary":"Test suite passed"}]},
+            "review":{"approved":true,"submission_id":"new-submission","actor":"fixture-reviewer"}});
+        match mutation {
+            "none" => issue["submission"] = Value::Null,
+            "unreviewed" => issue["review"] = Value::Null,
+            "wrong_submission" => issue["review"]["submission_id"] = json!("old-submission"),
+            "self_review" => issue["review"]["actor"] = json!("fixture-worker"),
+            "stale" => issue["submission"]["revision"] = json!(4),
+            "wrong_issue" => issue["key"] = json!("DEMO-2"),
+            "empty_evidence" => issue["submission"]["evidence"] = json!([]),
+            "rejected_review" => issue["review"]["approved"] = json!(false),
+            _ => {}
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let read_started = Arc::new(tokio::sync::Notify::new());
+        let board = Board {
+            final_issue: issue,
+            calls: calls.clone(),
+            read_started: read_started.clone(),
+            hold_final_read: mutation == "cancel_read",
+        };
+        let mcp: StreamableHttpService<Board, LocalSessionManager> = StreamableHttpService::new(
+            move || Ok(board.clone()),
+            Default::default(),
+            StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true),
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mcp_addr = listener.local_addr().unwrap();
+        let mcp_task = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new().nest_service("/mcp", mcp))
+                .await
+                .unwrap();
+        });
+        let d = tempfile::tempdir().unwrap();
+        let fake = start(vec![ok(text_body("claimed done"))]).await;
+        let mut s = Setup::new(d.path(), &fake.url);
+        let t = start_with(
+            &mut s,
+            &format!(
+                r#"
+[a2a.workboard]
+server = "board"
+project = "DEMO"
+require_approval = {approval}
+[[mcp_servers]]
+name = "board"
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+[mcp_servers.tools]
+workboard_execute = "allow"
+"#
+            ),
+        )
+        .await;
+        let mut msg = user_msg("complete this issue");
+        let revision = if mutation == "stale_baseline" { 3 } else { 4 };
+        msg["metadata"]["soulsteads"]["workboard"] =
+            json!({"issueKey":"DEMO-1","afterRevision":revision});
+        let (_, reply) = t
+            .rpc(
+                "SendMessage",
+                json!({"message":msg,
+            "configuration":{"returnImmediately":mutation == "cancel_read"}}),
+            )
+            .await;
+        let read = json!({"op":"issue_get","key":"DEMO-1"});
+        if mutation == "stale_baseline" {
+            assert!(reply["error"].is_object());
+            assert!(fake.requests.lock().unwrap().is_empty());
+            assert_eq!(*calls.lock().unwrap(), vec![read]);
+        } else if mutation == "cancel_read" {
+            let task = &reply["result"]["task"];
+            assert_eq!(task["status"]["state"], "TASK_STATE_WORKING");
+            tokio::time::timeout(Duration::from_secs(3), read_started.notified())
+                .await
+                .unwrap();
+            let (_, canceled) = tokio::time::timeout(
+                Duration::from_secs(3),
+                t.rpc("CancelTask", json!({"id":task["id"]})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(canceled["result"]["status"]["state"], "TASK_STATE_CANCELED");
+            assert!(canceled["result"].get("artifacts").is_none());
+            assert!(canceled["result"]["metadata"]["soulsteads"]
+                .get("workboardDeliveryVerified")
+                .is_none());
+            assert_eq!(*calls.lock().unwrap(), vec![read.clone(), read]);
+        } else {
+            let task = &reply["result"]["task"];
+            let state = if verified {
+                "TASK_STATE_COMPLETED"
+            } else {
+                "TASK_STATE_FAILED"
+            };
+            assert_eq!(task["status"]["state"], state, "{mutation}: {task}");
+            assert_eq!(
+                task["metadata"]["soulsteads"]["workboardDeliveryVerified"],
+                verified
+            );
+            assert_eq!(task.get("artifacts").is_some(), verified);
+            let (_, reread) = t.rpc("GetTask", json!({"id":task["id"]})).await;
+            assert_eq!(reread["result"]["status"]["state"], state);
+            assert_eq!(*calls.lock().unwrap(), vec![read.clone(), read]);
+        }
+        t.srv.shutdown().await;
+        mcp_task.abort();
+        let _ = mcp_task.await;
+    }
+}
+
+#[tokio::test]
 async fn send_message_runs_a_tool_bearing_task_to_completion_with_an_artifact() {
     let d = tempfile::tempdir().unwrap();
     let fake = start(vec![
@@ -1641,6 +1981,14 @@ async fn a_task_that_was_mid_run_at_restart_is_failed_never_completed_or_replaye
     let (_, g) = t.rpc("GetTask", json!({"id": run})).await;
     let st = &g["result"]["status"];
     assert_eq!(st["state"], "TASK_STATE_FAILED", "never COMPLETED: {g}");
+    assert_eq!(
+        g["result"]["history"][0]["messageId"],
+        format!("{run}-user")
+    );
+    assert_eq!(
+        g["result"]["history"][0]["parts"],
+        json!([{"text":"was working"}])
+    );
     let note = st["message"]["parts"][0]["text"].as_str().unwrap();
     assert!(
         note.contains("UNKNOWN") && note.contains("Nothing was replayed"),
@@ -2327,4 +2675,861 @@ async fn interrupted_agent_task_reads_do_not_block_resume() {
             assert_eq!(resumed.final_text.as_deref(), Some("Resumed."));
         }
     }
+}
+
+#[tokio::test]
+async fn invalid_history_length_rejected_before_sending_or_creating_a_task() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![ok(text_body("fixture answer"))]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+
+    for bad in [
+        json!(true),
+        json!(0.5),
+        json!([0]),
+        json!({"value": 0}),
+        json!(-1),
+        json!("-1"),
+        json!(" 1"),
+        json!(2147483648_u64),
+        json!("2147483648"),
+    ] {
+        for config in [json!({"historyLength":bad}), json!({"history_length":bad})] {
+            let params = json!({"message": user_msg("invalid history"),"configuration":config});
+            for method in ["SendMessage", "SendStreamingMessage"] {
+                let (_, error) = t.rpc(method, params.clone()).await;
+                assert_eq!(code(&error), -32602, "{method} with {bad}: {error}");
+            }
+        }
+    }
+    let config = json!({"historyLength":null,"history_length":0});
+    let (_, error) = t
+        .rpc(
+            "SendMessage",
+            json!({"message":user_msg("duplicate"),"configuration":config}),
+        )
+        .await;
+    assert_eq!(code(&error), -32602, "{error}");
+    let (_, list) = t.rpc("ListTasks", json!({})).await;
+    assert_eq!(list["result"]["totalSize"], 0, "{list}");
+    assert!(
+        fake.requests.lock().unwrap().is_empty(),
+        "invalid limits may not call the provider"
+    );
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn history_length_accepts_decimal_strings_and_preserves_artifacts() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start((0..10).map(|_| ok(text_body("fixture answer"))).collect()).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+
+    for (configuration, length) in [
+        (json!({}), 2),
+        (json!({"historyLength": null}), 2),
+        (json!({"historyLength": 0}), 0),
+        (json!({"historyLength": "0"}), 0),
+        (json!({"history_length": "0"}), 0),
+        (json!({"historyLength": 1}), 1),
+        (json!({"historyLength": "1"}), 1),
+        (json!({"historyLength": i32::MAX}), 2),
+        (json!({"historyLength": "2147483647"}), 2),
+    ] {
+        let (_, response) = t
+            .rpc("SendMessage", json!({"message": user_msg("fixture prompt"),"configuration":configuration.clone()}))
+            .await;
+        let task = &response["result"]["task"];
+        let check = |result: &Value| {
+            assert_eq!(
+                result["status"]["state"], "TASK_STATE_COMPLETED",
+                "{result}"
+            );
+            assert_eq!(result["artifacts"][0]["parts"][0]["text"], "fixture answer");
+            let messages = result["history"].as_array().unwrap();
+            assert_eq!(messages.len(), length, "{configuration}: {result}");
+            if length != 0 {
+                assert_eq!(
+                    messages.last().unwrap()["parts"][0]["text"],
+                    "fixture answer"
+                );
+            }
+        };
+        check(task);
+
+        let mut get = configuration.clone();
+        get["id"] = task["id"].clone();
+        let (_, response) = t.rpc("GetTask", get).await;
+        check(&response["result"]);
+        let mut list = configuration.clone();
+        list["contextId"] = task["contextId"].clone();
+        list["includeArtifacts"] = true.into();
+        let (_, response) = t.rpc("ListTasks", list).await;
+        check(&response["result"]["tasks"][0]);
+
+        for bad in [
+            json!(true),
+            json!(0.5),
+            json!(-1),
+            json!(2147483648_u64),
+            json!("2147483648"),
+        ] {
+            let (_, error) = t
+                .rpc("GetTask", json!({"id":task["id"],"historyLength":bad}))
+                .await;
+            assert_eq!(code(&error), -32602, "{error}");
+            let (_, error) = t
+                .rpc(
+                    "ListTasks",
+                    json!({"contextId":task["contextId"],"historyLength":bad}),
+                )
+                .await;
+            assert_eq!(code(&error), -32602, "{error}");
+        }
+    }
+
+    let (status, content_type, body) = t
+        .stream(
+            "SendStreamingMessage",
+            json!({"message":user_msg("fixture stream"),"configuration":{"historyLength":"0"}}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(content_type.starts_with("text/event-stream"));
+    let events = sse_events(&body);
+    let task = &events[0]["result"]["task"];
+    assert_eq!(task["history"], json!([]), "{body}");
+    let (_, completed) = t.rpc("GetTask", json!({"id":task["id"]})).await;
+    assert_eq!(
+        completed["result"]["status"]["state"],
+        "TASK_STATE_COMPLETED"
+    );
+    assert_eq!(completed["result"]["history"].as_array().unwrap().len(), 2);
+    assert_eq!(fake.requests.lock().unwrap().len(), 10);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn blocking_wait_timeout_returns_an_admitted_task_to_follow_without_resubmitting() {
+    for explicit_blocking in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let (fake, received, release) =
+            start_with_response_gate(vec![ok(text_body("fixture done"))], 0).await;
+        let mut s = Setup::new(d.path(), &fake.url);
+        s.tools = &[];
+        let t = start_with(&mut s, "request_timeout_secs = 1").await;
+        let mut params = json!({"message": user_msg("fixture message")});
+        if explicit_blocking {
+            params["configuration"] = json!({"returnImmediately": false});
+        }
+        let t_ref = &t;
+        let ((http, response), ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(t_ref.rpc("SendMessage", params), async {
+                received.await.expect("provider sees the admitted task");
+            })
+        })
+        .await
+        .expect("blocking SendMessage returns at its wait deadline");
+
+        assert_eq!(http, 200, "{response}");
+        assert!(response.get("result").is_none(), "{response}");
+        assert_eq!(code(&response), -32000);
+        assert_eq!(reason(&response), "BLOCKING_WAIT_TIMEOUT");
+        let meta = &response["error"]["data"][0]["metadata"];
+        let task_id = meta["taskId"]
+            .as_str()
+            .expect("error identifies the admitted task");
+        let (_, working) = t.rpc("GetTask", json!({"id":task_id})).await;
+        assert_eq!(working["result"]["id"], task_id);
+        assert_eq!(working["result"]["contextId"], meta["contextId"]);
+        assert_eq!(working["result"]["status"]["state"], "TASK_STATE_WORKING");
+        assert!(working["result"].get("artifacts").is_none(), "{working}");
+
+        release
+            .send(())
+            .expect("release the original provider request");
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, snapshot) = t.rpc("GetTask", json!({"id":task_id})).await;
+                if snapshot["result"]["status"]["state"] == "TASK_STATE_COMPLETED" {
+                    break snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("original admitted task completes");
+        assert_eq!(completed["result"]["id"], task_id);
+        assert_eq!(
+            completed["result"]["artifacts"][0]["parts"][0]["text"],
+            "fixture done"
+        );
+        assert_eq!(
+            fake.requests.lock().unwrap().len(),
+            1,
+            "no second model dispatch"
+        );
+        let (_, list) = t.rpc("ListTasks", json!({})).await;
+        assert_eq!(list["result"]["totalSize"], 1);
+        t.srv.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn list_tasks_cursor_does_not_repeat_after_new_arrival() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(text_body("a")),
+        ok(text_body("b")),
+        ok(text_body("c")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let a = send_text(&t, "a", None).await;
+    let b = send_text(&t, "b", None).await;
+    let (_, p1) = t
+        .rpc(
+            "ListTasks",
+            json!({"status":"TASK_STATE_COMPLETED", "pageSize":1}),
+        )
+        .await;
+    let tasks = p1["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{p1}");
+    assert_eq!(tasks[0]["id"], b["id"], "newest first: {p1}");
+    let token = p1["result"]["nextPageToken"].as_str().unwrap().to_string();
+    assert!(!token.is_empty(), "{p1}");
+    let c = send_text(&t, "c", None).await;
+    let (_, p2) = t
+        .rpc(
+            "ListTasks",
+            json!({"status":"TASK_STATE_COMPLETED", "pageSize":1, "pageToken":token}),
+        )
+        .await;
+    let tasks2 = p2["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks2.len(), 1, "{p2}");
+    assert_eq!(
+        tasks2[0]["id"], a["id"],
+        "page 2 must resume after B, not repeat it: {p2}"
+    );
+    let token2 = p2["result"]["nextPageToken"].as_str().unwrap().to_string();
+    assert!(
+        token2.is_empty(),
+        "page 2 returned the oldest task, so the walk must be exhausted: {p2}"
+    );
+    let (_, fresh) = t
+        .rpc("ListTasks", json!({"status":"TASK_STATE_COMPLETED"}))
+        .await;
+    let ids: Vec<&str> = fresh["result"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            c["id"].as_str().unwrap(),
+            b["id"].as_str().unwrap(),
+            a["id"].as_str().unwrap()
+        ],
+        "{fresh}"
+    );
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_tasks_cursor_survives_retention_shifting_the_registry_front() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(text_body("a")),
+        ok(text_body("b")),
+        ok(text_body("c")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "max_tasks_retained = 2").await;
+    let a = send_text(&t, "first", None).await;
+    let b = send_text(&t, "second", None).await;
+    let (_, first) = t.rpc("ListTasks", json!({"pageSize": 1})).await;
+    assert_eq!(first["result"]["tasks"][0]["id"], b["id"], "{first}");
+    let token = first["result"]["nextPageToken"].as_str().unwrap();
+    assert!(!token.is_empty(), "{first}");
+    let c = send_text(&t, "third", None).await;
+    let (_, gone) = t.rpc("GetTask", json!({"id": a["id"]})).await;
+    assert_eq!(reason(&gone), "TASK_NOT_FOUND", "{gone}");
+    let (_, next) = t
+        .rpc("ListTasks", json!({"pageSize": 1, "pageToken": token}))
+        .await;
+    assert_eq!(next["result"]["tasks"], json!([]), "{next}");
+    assert_eq!(next["result"]["nextPageToken"], "", "{next}");
+    assert_eq!(next["result"]["totalSize"], 2, "{next}");
+    t.srv.shutdown().await;
+
+    let t = start_with(&mut s, "max_tasks_retained = 2").await;
+    let (_, stale) = t
+        .rpc("ListTasks", json!({"pageSize": 1, "pageToken": token}))
+        .await;
+    assert_eq!(reason(&stale), "INVALID_PARAMS", "{stale}");
+    let (_, fresh) = t.rpc("ListTasks", json!({"pageSize": 1})).await;
+    assert_eq!(fresh["result"]["tasks"][0]["id"], c["id"], "{fresh}");
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_tasks_cursor_keeps_the_boundary_when_an_unseen_task_finishes() {
+    let d = tempfile::tempdir().unwrap();
+    let (fake, held_request, release) = start_with_response_gate(
+        vec![
+            ok(text_body("late first result")),
+            ok(text_body("second result")),
+            ok(text_body("third result")),
+        ],
+        0,
+    )
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "max_concurrent_tasks = 3").await;
+    let (_, pending) = t
+        .rpc(
+            "SendMessage",
+            json!({
+                "message":user_msg("first task"),
+                "configuration":{"returnImmediately":true}
+            }),
+        )
+        .await;
+    let late = pending["result"]["task"]["id"]
+        .as_str()
+        .expect("working task")
+        .to_string();
+    tokio::time::timeout(Duration::from_secs(4), held_request)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let second = send_text(&t, "second task", None).await;
+    let third = send_text(&t, "third task", None).await;
+    let (_, first_page) = t.rpc("ListTasks", json!({"pageSize":1})).await;
+    assert_eq!(first_page["result"]["tasks"][0]["id"], third["id"]);
+    let token = first_page["result"]["nextPageToken"].as_str().unwrap();
+    let (_, steady) = t
+        .rpc("ListTasks", json!({"pageSize":1,"pageToken":token}))
+        .await;
+    assert_eq!(steady["result"]["tasks"][0]["id"], second["id"]);
+    let (_, wrong_query) = t
+        .rpc(
+            "ListTasks",
+            json!({
+                "pageSize":1, "pageToken":token, "status":"TASK_STATE_COMPLETED"
+            }),
+        )
+        .await;
+    assert_eq!(code(&wrong_query), -32602, "{wrong_query}");
+
+    // Status timestamps have millisecond precision; keep the gated completion
+    // outside the latest completed task's timestamp bucket.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, task) = t.rpc("GetTask", json!({"id":late})).await;
+            if task["result"]["status"]["state"] == "TASK_STATE_COMPLETED" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (_, continuation) = t
+        .rpc("ListTasks", json!({"pageSize":1,"pageToken":token}))
+        .await;
+    assert_eq!(continuation["result"]["tasks"][0]["id"], second["id"]);
+    assert_eq!(continuation["result"]["nextPageToken"], "");
+    assert_eq!(continuation["result"]["totalSize"], 3);
+    let (_, restart) = t.rpc("ListTasks", json!({"pageSize":1})).await;
+    assert_eq!(restart["result"]["tasks"][0]["id"], late);
+    assert_eq!(fake.requests.lock().unwrap().len(), 3);
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn list_tasks_timestamp_filter_is_typed_and_accepts_protojson_offsets() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![ok(text_body("one result"))]).await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut s, "").await;
+    let task = send_text(&t, "one task", None).await;
+    let exact = task["status"]["timestamp"].as_str().unwrap();
+    // Harness emits UTC timestamps with exactly three fractional digits.
+    let milliseconds = exact.strip_suffix('Z').unwrap();
+    let offset = format!("{milliseconds}+00:00");
+    let next_nanosecond = format!("{milliseconds}000001Z");
+    for params in [
+        json!({"statusTimestampAfter":exact}),
+        json!({"status_timestamp_after":offset}),
+        json!({"statusTimestampAfter":null}),
+    ] {
+        let (_, list) = t.rpc("ListTasks", params).await;
+        assert_eq!(list["result"]["totalSize"], 1, "{list}");
+        assert_eq!(list["result"]["tasks"][0]["id"], task["id"], "{list}");
+    }
+    let (_, later) = t
+        .rpc("ListTasks", json!({"statusTimestampAfter":next_nanosecond}))
+        .await;
+    assert_eq!(later["result"]["totalSize"], 0, "{later}");
+    assert_eq!(later["result"]["tasks"], json!([]), "{later}");
+    for bad in [
+        json!({"statusTimestampAfter":123}),
+        json!({"statusTimestampAfter":[]}),
+        json!({"statusTimestampAfter":"2026-02-29T00:00:00Z"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00.0000000001Z"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00+24:00"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00+01:-1"}),
+        json!({"statusTimestampAfter":"2026-12-01T00:00:00.Z"}),
+        json!({"statusTimestampAfter":null,"status_timestamp_after":exact}),
+        json!({"pageToken":1}),
+    ] {
+        let (_, error) = t.rpc("ListTasks", bad.clone()).await;
+        assert_eq!(code(&error), -32602, "{bad}: {error}");
+    }
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_a2a_send_follows_a_blocking_timeout_without_resending() {
+    use axum::{body::Bytes, routing::post, Router};
+    use soulsteads_harness::{events::Event, policy::ApproveAll, RunRequest, RunStatus};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    let reviewer_dir = tempfile::tempdir().unwrap();
+    let (reviewer_model, received, release) =
+        start_with_response_gate(vec![ok(text_body("Review fixture complete."))], 0).await;
+    let mut reviewer_setup = Setup::new(reviewer_dir.path(), &reviewer_model.url);
+    reviewer_setup.tools = &[];
+    let reviewer = start_with(&mut reviewer_setup, "request_timeout_secs = 1").await;
+
+    let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider_url = format!("http://{}/v1", provider.local_addr().unwrap());
+    let release = Arc::new(Mutex::new(Some(release)));
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let count = request_count.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |request: Bytes| {
+            let release = release.clone();
+            let step = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let request: Value = serde_json::from_slice(&request).unwrap();
+                let body = match step {
+                    0 => calls_body(&[(
+                        "send",
+                        "a2a_send",
+                        r#"{"peer":"reviewer","brief":"Review the local fixture."}"#,
+                    )]),
+                    1 => {
+                        let response = request["messages"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|message| message["tool_call_id"] == "send")
+                            .and_then(|message| message["content"].as_str())
+                            .unwrap();
+                        let receipt: Value = serde_json::from_str(response).unwrap();
+                        let args = json!({"peer":"reviewer","task_id":receipt["task_id"],"timeout_seconds":5});
+                        release.lock().unwrap().take().unwrap().send(()).unwrap();
+                        calls_body(&[("read", "a2a_wait", &args.to_string())])
+                    }
+                    _ => text_body("The original review was observed."),
+                };
+                ([(axum::http::header::CONTENT_TYPE, "application/json")], body)
+            }
+        }),
+    );
+    let provider = tokio::spawn(async move { axum::serve(provider, app).await.unwrap() });
+    let key = unique_var();
+    std::env::set_var(&key, &reviewer.token);
+    let peers = format!(
+        "[a2a_peers.reviewer]\naddress = '{}'\ntoken_env = '{key}'\n",
+        reviewer.srv.local_addr()
+    );
+    let coordinator_dir = tempfile::tempdir().unwrap();
+    let mut coordinator = Setup::new(coordinator_dir.path(), &provider_url);
+    coordinator.tools = &["a2a_send", "a2a_get_task", "a2a_wait"];
+    coordinator.extra_toml = &peers;
+    let (mut engine, events) = coordinator.engine();
+    engine.approver = Arc::new(ApproveAll);
+    let (result, received) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(
+            engine.run(
+                RunRequest {
+                    task: "Obtain the fixture review.".into(),
+                    session_id: None,
+                    ack_interrupted: vec![],
+                    allow_instruction_change: false,
+                    allow_grants_change: false,
+                },
+                CancellationToken::new(),
+            ),
+            received,
+        )
+    })
+    .await
+    .expect("both coordinator and reviewer respond");
+    received.expect("the reviewer receives the original provider request");
+    let (_, listed) = reviewer.rpc("ListTasks", json!({})).await;
+    std::env::remove_var(key);
+    provider.abort();
+    let _ = provider.await;
+    reviewer.srv.shutdown().await;
+    assert_eq!(reviewer_model.requests.lock().unwrap().len(), 1);
+    assert_eq!(listed["result"]["totalSize"], 1);
+
+    let outputs: Vec<_> = events
+        .events()
+        .into_iter()
+        .filter_map(|event| match event.event {
+            Event::ToolResult {
+                call_id,
+                status,
+                output,
+                ..
+            } => Some((call_id, status, output)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(result.unwrap().status, RunStatus::Completed, "{outputs:?}");
+    assert_eq!(request_count.load(Ordering::SeqCst), 3);
+    let [(send, send_status, send_output), (read, read_status, read_output)] = outputs.as_slice()
+    else {
+        panic!("expected one send and one read: {outputs:?}");
+    };
+    assert_eq!((send.as_str(), send_status.as_str()), ("send", "ok"));
+    assert_eq!((read.as_str(), read_status.as_str()), ("read", "ok"));
+    let receipt: Value = serde_json::from_str(send_output).unwrap();
+    let snapshot: Value = serde_json::from_str(read_output).unwrap();
+    assert_eq!(receipt["task_id"], listed["result"]["tasks"][0]["id"]);
+    assert_eq!(receipt["state"], "TASK_STATE_WORKING");
+    assert!(receipt.get("untrusted_peer_text").is_none());
+    assert_eq!(snapshot["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(snapshot["untrusted_peer_text"], "Review fixture complete.");
+}
+
+#[tokio::test]
+async fn a2a_model_context_opt_in_compacts_complete_rounds_without_replaying_them() {
+    let d = tempfile::tempdir().unwrap();
+    let args = r#"{"path":"long.txt"}"#;
+    let fake = start(vec![
+        ok(calls_body(&[("r1", "read_file", args)])),
+        ok(text_body("Initial read complete")),
+        ok(calls_body(&[("r2", "read_file", args)])),
+        ok(text_body("Earlier evidence retained")),
+        ok(calls_body(&[("r3", "read_file", args)])),
+        ok(text_body("Verified evidence: fixture line 1")),
+        ok(text_body("latest correction acknowledged")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &fake.url);
+    s.limits = "max_turns = 10\n[limits.model_context]\nmodel = \"fake-model\"\nwindow_tokens = 6500\nreserve_output_tokens = 1024";
+    std::fs::write(s.workspace().join("long.txt"), "fixture\n".repeat(375)).unwrap();
+    let t = start_with(&mut s, "").await;
+    let (_, first) = t
+        .rpc(
+            "SendMessage",
+            json!({"message": user_msg("Read the fixture")}),
+        )
+        .await;
+    let id = first["result"]["task"]["contextId"].as_str().unwrap();
+    for correction in [
+        "Read it again",
+        "Correction: don't treat review as completion",
+    ] {
+        let mut followup = user_msg(correction);
+        followup["contextId"] = json!(id);
+        let (status, response) = t.rpc("SendMessage", json!({"message": followup})).await;
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(
+            response["result"]["task"]["status"]["state"],
+            "TASK_STATE_COMPLETED"
+        );
+    }
+    {
+        let wire = fake.requests.lock().unwrap();
+        assert_eq!(wire.len(), 7);
+        let summary: Value = serde_json::from_str(&wire[5]).unwrap();
+        assert!(summary.get("tools").is_none());
+        let next: Value = serde_json::from_str(&wire[6]).unwrap();
+        let messages = next["messages"].as_array().unwrap();
+        assert!(wire[6].contains("Verified evidence: fixture line 1"));
+        assert!(wire[6].contains("don't treat review as completion"));
+        assert!(messages
+            .iter()
+            .any(|message| message["tool_call_id"] == "r3"));
+        assert!(messages
+            .iter()
+            .any(|message| message["tool_calls"][0]["id"] == "r3"));
+        assert_eq!(next["max_tokens"], 1024);
+    }
+    let records = soulsteads_harness::journal::SessionStore::new(&s.home(), "tester")
+        .records(id)
+        .unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r, soulsteads_harness::journal::Record::ToolAttempt { .. }))
+            .count(),
+        3
+    );
+    t.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn sender_id_and_text_part_boundaries_survive_task_history() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![
+        ok(text_body("done")),
+        ok(text_body("continued")),
+        ok(text_body("control")),
+        ok(text_body("compat appended")),
+    ])
+    .await;
+    let mut setup = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut setup, "").await;
+    let message_id = "sender-assigned-id-48-53";
+    let first = "Shelf Café: two notebooks.";
+    let second = "Shelf B: one notebook.";
+    let message = json!({"messageId":message_id,"role":"ROLE_USER","parts":[
+        {"text":first,"mediaType":"text/plain"},{"text":second,"mediaType":"text/plain"}
+    ]});
+    let (_, sent) = t.rpc("SendMessage", json!({"message":message})).await;
+    let task_id = sent["result"]["task"]["id"].as_str().unwrap().to_string();
+    let context = sent["result"]["task"]["contextId"].as_str().unwrap();
+    let journal_lines = std::fs::read_to_string(setup.session_path(context)).unwrap();
+    let user_record: Value = journal_lines
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .find(|record: &Value| record["kind"] == "user_message")
+        .unwrap();
+    assert_eq!(user_record["a2a"]["message_id"], message_id);
+    assert_eq!(
+        user_record["a2a"]["text_part_boundaries"],
+        json!([{"start":0,"end":first.len()},{"start":first.len()+1,"end":first.len()+1+second.len()}])
+    );
+    assert_eq!(
+        user_record["a2a"].as_object().unwrap().len(),
+        2,
+        "only the approved A2A projection is persisted"
+    );
+    let expected = json!([{"text":first},{"text":second}]);
+    assert_eq!(
+        sent["result"]["task"]["history"][0]["messageId"],
+        message_id
+    );
+    assert_eq!(sent["result"]["task"]["history"][0]["parts"], expected);
+    let (_, got) = t
+        .rpc("GetTask", json!({"id":task_id,"historyLength":2}))
+        .await;
+    assert_eq!(got["result"]["history"][0]["messageId"], message_id);
+    assert_eq!(got["result"]["history"][0]["parts"], expected);
+    let (_, listed) = t
+        .rpc(
+            "ListTasks",
+            json!({"includeArtifacts":true,"historyLength":2}),
+        )
+        .await;
+    assert_eq!(
+        listed["result"]["tasks"][0]["history"][0]["messageId"],
+        message_id
+    );
+    assert_eq!(
+        listed["result"]["tasks"][0]["history"][0]["parts"],
+        expected
+    );
+    let followup_id = "sender-followup-id";
+    let mut followup = json!({"messageId":followup_id,"role":"ROLE_USER","parts":[{"text":"continue the same context"}]});
+    followup["contextId"] = json!(context);
+    let (_, followed) = t.rpc("SendMessage", json!({"message":followup})).await;
+    let followup_task = followed["result"]["task"]["id"].as_str().unwrap();
+    assert_eq!(
+        followed["result"]["task"]["history"][0]["messageId"],
+        followup_id
+    );
+    assert_eq!(
+        followed["result"]["task"]["history"][0]["parts"],
+        json!([{"text":"continue the same context"}])
+    );
+    let (_, follow_get) = t
+        .rpc("GetTask", json!({"id":followup_task,"historyLength":2}))
+        .await;
+    assert_eq!(follow_get["result"]["history"][0]["messageId"], followup_id);
+    let (_, follow_list) = t
+        .rpc(
+            "ListTasks",
+            json!({"contextId":context,"includeArtifacts":true,"historyLength":2}),
+        )
+        .await;
+    assert_eq!(
+        follow_list["result"]["tasks"][0]["history"][0]["messageId"],
+        followup_id
+    );
+    // When supplied by the compatibility qualification, exercise the exact
+    // unmodified-base CLI as a real reader and appender of the new record.
+    let mut compat_run_id = None;
+    if let Some(old_bin) = std::env::var_os("A2A_COMPAT_OLD_BIN") {
+        use std::process::Command;
+        let context = sent["result"]["task"]["contextId"].as_str().unwrap();
+        let journal = setup.session_path(context);
+        let before = std::fs::read(&journal).unwrap();
+        let config = d.path().join("compat.toml");
+        std::fs::write(&config, setup.toml()).unwrap();
+        let bin = std::path::PathBuf::from(old_bin);
+        let config_arg = config.to_string_lossy().into_owned();
+        let home_arg = setup.home().to_string_lossy().into_owned();
+        let context_arg = context.to_string();
+        let read_bin = bin.clone();
+        let read_args = vec![
+            "--config".to_string(),
+            config_arg.clone(),
+            "--home".to_string(),
+            home_arg.clone(),
+            "show".to_string(),
+            context_arg.clone(),
+        ];
+        let read =
+            tokio::task::spawn_blocking(move || Command::new(read_bin).args(read_args).output())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            read.status.success(),
+            "old CLI read failed: {}",
+            String::from_utf8_lossy(&read.stderr)
+        );
+        let readback: Value = serde_json::from_slice(&read.stdout).unwrap();
+        assert_eq!(
+            readback["status"], "completed",
+            "old CLI did not admit the new journal: {readback}"
+        );
+        assert!(
+            readback["records"].as_u64().unwrap() >= 7,
+            "old CLI readback omitted the journal records: {readback}"
+        );
+        let append_bin = bin;
+        let append_args = vec![
+            "--config".to_string(),
+            config_arg,
+            "--home".to_string(),
+            home_arg,
+            "run".to_string(),
+            "--session".to_string(),
+            context_arg,
+            "compatibility append".to_string(),
+        ];
+        let append = tokio::task::spawn_blocking(move || {
+            Command::new(append_bin).args(append_args).output()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            append.status.success(),
+            "old CLI append failed: {}",
+            String::from_utf8_lossy(&append.stderr)
+        );
+        compat_run_id = String::from_utf8_lossy(&append.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|event| event["run_id"].as_str().map(str::to_owned));
+        assert!(
+            compat_run_id.is_some(),
+            "old CLI did not report its appended run: {}",
+            String::from_utf8_lossy(&append.stdout)
+        );
+        let after = std::fs::read(&journal).unwrap();
+        assert!(
+            after.starts_with(&before),
+            "old reader/writer rewrote bytes already present"
+        );
+        assert!(
+            after.len() > before.len(),
+            "old CLI did not append a record"
+        );
+    }
+    let control = send_text(&t, &format!("{first}\n{second}"), None).await;
+    assert_ne!(control["id"], task_id);
+    let expected_calls = if std::env::var_os("A2A_COMPAT_OLD_BIN").is_some() {
+        4
+    } else {
+        3
+    };
+    assert_eq!(fake.requests.lock().unwrap().len(), expected_calls);
+    t.srv.shutdown().await;
+    let restarted = start_with(&mut setup, "").await;
+    let (_, reopened) = restarted
+        .rpc("GetTask", json!({"id": task_id, "historyLength": 2}))
+        .await;
+    assert_eq!(reopened["result"]["history"][0]["messageId"], message_id);
+    assert_eq!(reopened["result"]["history"][0]["parts"], expected);
+    if let Some(run_id) = compat_run_id {
+        let (_, old_appended) = restarted
+            .rpc("GetTask", json!({"id":run_id,"historyLength":2}))
+            .await;
+        assert_eq!(
+            old_appended["result"]["history"][0]["messageId"],
+            format!("{run_id}-user")
+        );
+        assert_eq!(
+            old_appended["result"]["history"][0]["parts"],
+            json!([{"text":"compatibility append"}])
+        );
+    }
+    assert_eq!(
+        fake.requests.lock().unwrap().len(),
+        expected_calls,
+        "restart/readback made no provider calls"
+    );
+    restarted.srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn a2a_history_distinguishes_two_parts_from_newline_equivalent_text() {
+    let d = tempfile::tempdir().unwrap();
+    let fake = start(vec![ok(text_body("done")), ok(text_body("done"))]).await;
+    let mut setup = Setup::new(d.path(), &fake.url);
+    let t = start_with(&mut setup, "").await;
+    let first = "Shelf Café: two notebooks.";
+    let second = "Shelf B: one notebook.";
+    let message = |id: &str, parts: Value| json!({"message":{"messageId":id,"role":"ROLE_USER","parts":parts}});
+    let (_, two) = t
+        .rpc(
+            "SendMessage",
+            message("two-parts", json!([{"text":first},{"text":second}])),
+        )
+        .await;
+    let (_, one) = t
+        .rpc(
+            "SendMessage",
+            message("one-part", json!([{"text":format!("{first}\n{second}")}])),
+        )
+        .await;
+    assert_eq!(
+        two["result"]["task"]["history"][0]["parts"],
+        json!([{"text":first},{"text":second}])
+    );
+    assert_eq!(
+        one["result"]["task"]["history"][0]["parts"],
+        json!([{"text":format!("{first}\n{second}")} ])
+    );
+    assert_ne!(
+        two["result"]["task"]["history"][0]["parts"],
+        one["result"]["task"]["history"][0]["parts"]
+    );
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
+    t.srv.shutdown().await;
 }

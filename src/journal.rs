@@ -18,9 +18,14 @@
 //! newline-terminated line or complete JSON value that cannot be decoded as a
 //! record is corruption. The journal is left untouched and the session refused.
 
+pub mod cancel_control;
 pub mod children;
 pub mod compaction;
+pub mod consumer;
 pub mod evidence;
+pub mod fork;
+pub mod goal_inspection;
+pub mod goals;
 pub mod jobs;
 pub mod observation;
 
@@ -30,7 +35,7 @@ use crate::provider::{Message, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn is_harness_id(value: &str) -> bool {
@@ -74,9 +79,61 @@ pub struct ContextLimit {
     pub remedy: String,
 }
 
+/// A2A-only information needed to reconstruct the submitted user message.
+/// Byte ranges refer to the existing journaled `content`; no request JSON or
+/// duplicate message text is retained.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct A2aUserMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_part_boundaries: Vec<A2aTextPartBoundary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct A2aTextPartBoundary {
+    pub start: usize,
+    pub end: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Record {
+    GoalBound {
+        binding: goals::Binding,
+    },
+    /// Unknown to older readers, which reject this complete record before
+    /// they can open a legacy runner or report a misleading allowance.
+    GoalTeamBound {
+        binding: goals::Binding,
+        delegation_sha256: String,
+    },
+    GoalReviewerDispatchReserved {
+        dispatch: goals::ReviewerDispatch,
+    },
+    GoalReviewerReceipt {
+        receipt: goals::ReviewerReceipt,
+    },
+    GoalReviewerReadReserved {
+        ordinal: u32,
+    },
+    GoalReviewerObserved {
+        attempt_id: String,
+        state: String,
+    },
+    GoalEvidence {
+        observation: crate::goal::GoalState,
+    },
+    GoalReserved {
+        resource: goals::Resource,
+        ordinal: u32,
+    },
+    GoalDisposition {
+        disposition: goals::Disposition,
+        revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<goals::Reason>,
+    },
     /// Immutable aggregate allowance, persisted before any parent/child call.
     DelegationEnvelope {
         policy_sha256: String,
@@ -96,6 +153,17 @@ pub enum Record {
         run_id: String,
         ordinal: u32,
         status: String,
+    },
+    /// On the shared root journal, account the checkpoint separately from
+    /// local summary text (the latter may live in an owned child's journal).
+    DelegationCheckpointUsage {
+        checkpoint_id: String,
+        session_id: String,
+        run_id: String,
+        ordinal: u32,
+        finished: bool,
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
     },
     GroupState {
         parent_attempt: String,
@@ -199,6 +267,11 @@ pub enum Record {
         check_id: Option<String>,
         prompt_tokens: Option<u64>,
         completion_tokens: Option<u64>,
+        #[serde(
+            default,
+            skip_serializing_if = "crate::provider::UsageDetails::is_empty"
+        )]
+        details: crate::provider::UsageDetails,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         served_model: Option<String>,
     },
@@ -220,8 +293,9 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         evidence: Vec<String>,
     },
-    /// Actual selected working request history, recorded only for compacted
-    /// sessions. System instructions remain current and are recorded by hash.
+    /// Selected working request history, recorded only for compacted sessions.
+    /// Run-local memory tool payloads and remote skills are omitted. System
+    /// instructions remain current and are recorded by hash.
     CompactionUsed {
         run_id: String,
         turn: u32,
@@ -231,9 +305,13 @@ pub enum Record {
         messages_sha256: String,
     },
     /// Reservation charged durably before the single tool-free summary call.
-    CompactionStarted { request: compaction::Reservation },
+    CompactionStarted {
+        request: compaction::Reservation,
+    },
     /// A summary completion is never a task/run completion.
-    CompactionFinished { result: compaction::Completion },
+    CompactionFinished {
+        result: compaction::Completion,
+    },
     SessionStarted {
         agent_id: String,
         session_id: String,
@@ -251,6 +329,14 @@ pub enum Record {
         /// Sorted granted tool names. Absent in journals written before M2.
         #[serde(default)]
         tools: Option<Vec<String>>,
+    },
+    /// Provenance only: no inherited tool authority, job, or active run.
+    SessionForked {
+        lineage: fork::Lineage,
+    },
+    /// Inherited, admitted conversation data; never an executable tool attempt.
+    ForkContext {
+        message: Message,
     },
     /// Operator explicitly allowed a changed instruction set on resume.
     InstructionsChanged {
@@ -270,6 +356,15 @@ pub enum Record {
     SkillsDiscovered {
         skills: Vec<serde_json::Value>,
         diagnostics: serde_json::Value,
+    },
+    /// Optional, informational record written before the existing approver is
+    /// invoked. Not a tool attempt, a decision or replay authority.
+    ApprovalRequested {
+        run_id: String,
+        attempt_id: String,
+        effect: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_id: Option<String>,
     },
     /// The approval decision for an `ask` tool (or a policy denial), made
     /// durable BEFORE the effect (before the `tool_attempt`, which only follows
@@ -292,7 +387,13 @@ pub enum Record {
     /// The run was accepted: session opened, identity and grants verified,
     /// interrupted work reconciled. Written before anything of the run runs.
     /// Absent in journals written before M6a (legacy; see [`derive_runs`]).
-    RunAdmitted { run_id: String },
+    RunAdmitted {
+        run_id: String,
+    },
+    /// The operator opted this exact run into local cooperative cancellation.
+    RunControlEnabled {
+        run_id: String,
+    },
     /// The run is about to make its first model request (written after
     /// `run_admitted` and the user message). Before M6a it was written first.
     RunStarted {
@@ -302,6 +403,10 @@ pub enum Record {
     UserMessage {
         run_id: String,
         content: String,
+        /// Minimal A2A history projection; absent for ordinary CLI/ACP runs and
+        /// legacy records. Contains no raw request envelope.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        a2a: Option<A2aUserMessage>,
         /// Attached images (references only; the bytes are in the session's image
         /// sidecar). Omitted when empty so records written before images existed
         /// re-serialize byte-identically.
@@ -393,6 +498,12 @@ pub enum Record {
     /// `blocked`, or a fail-closed outcome: `invalid`, `error`, `timeout`,
     /// `cancelled`, `interrupted`. For `continue`, `feedback` is the message
     /// delivered to the agent (replayed into the session context on resume).
+    GoalDecision {
+        run_id: String,
+        decision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+    },
     BeforeStopDecision {
         run_id: String,
         check_id: String,
@@ -501,6 +612,7 @@ pub struct SessionState {
     pub recorded_uncertainty: bool,
     /// Assistant tool calls never attempted and never answered (safe to mark not executed).
     pub unattempted: Vec<Pending>,
+    pub forked_from: Option<fork::Lineage>,
     pub records: usize,
     pub torn_tail: Option<TornTail>,
     /// The last record was complete but lacked its newline terminator.
@@ -807,6 +919,15 @@ impl SessionStore {
     }
 
     pub fn create(&self, session_id: &str, id: &SessionIdentity) -> Result<Journal, HarnessError> {
+        self.create_with_records(session_id, id, &[])
+    }
+
+    fn create_with_records(
+        &self,
+        session_id: &str,
+        id: &SessionIdentity,
+        initial: &[Record],
+    ) -> Result<Journal, HarnessError> {
         let path = self.path(session_id)?;
         crate::private::ensure_dirs(&self.home, &self.dir)?;
         // Atomic creation: the header is written and fsynced into a hidden
@@ -837,6 +958,7 @@ impl SessionStore {
                 workspace: id.workspace.clone(),
                 tools: Some(id.tools.clone()),
             })
+            .and_then(|_| initial.iter().try_for_each(|r| j.append(r)))
             .and_then(|_| {
                 self.rename_into_place(&tmp, &path)
                     .map_err(HarnessError::from)
@@ -871,6 +993,79 @@ impl SessionStore {
         for raw in bytes.split_inclusive(|b| *b == b'\n') {
             if let Some(line) = decode_line(raw, offset)? {
                 out.push((line.ts_ms, line.record));
+            }
+            offset += raw.len();
+        }
+        Ok(out)
+    }
+
+    /// Read a bounded, identity-checked view from one byte snapshot. This
+    /// never creates locks, repairs a journal, or starts a session.
+    pub fn display_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionDisplaySnapshot, HarnessError> {
+        use std::io::Read;
+        const MAX_BYTES: u64 = 16 * 1024 * 1024;
+        let writer_before = self.writer_live(session_id)?;
+        let file = crate::private::open_read(&self.home, &self.path(session_id)?)?;
+        crate::config::require_single_link(&file.metadata()?, "session journal")
+            .map_err(HarnessError::SessionInvalid)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(HarnessError::SessionInvalid(
+                "journal exceeds display snapshot limit".into(),
+            ));
+        }
+        let state = parse_state(&bytes)?;
+        self.check_identity(&state, session_id)?;
+        let mut records = Vec::new();
+        let mut offset = 0;
+        for raw in bytes.split_inclusive(|b| *b == b'\n') {
+            if let Some(line) = decode_line(raw, offset)? {
+                records.push((line.ts_ms, line.record));
+            }
+            offset += raw.len();
+        }
+        let writer_after = self.writer_live(session_id)?;
+        Ok(SessionDisplaySnapshot {
+            state,
+            records,
+            writer_live: writer_before || writer_after,
+        })
+    }
+
+    /// A bounded snapshot from one descriptor, without repairs or lock creation.
+    pub(crate) fn closed_snapshot(
+        &self,
+        session_id: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<Record>, HarnessError> {
+        use std::io::Read;
+
+        let file = crate::private::open_read(&self.home, &self.path(session_id)?)?;
+        crate::config::require_single_link(&file.metadata()?, "session journal")
+            .map_err(HarnessError::SessionInvalid)?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(HarnessError::SessionInvalid(
+                "journal exceeds snapshot byte limit".into(),
+            ));
+        }
+        let state = parse_state(&bytes)?;
+        self.check_identity(&state, session_id)?;
+        if state.open_run.is_some() || state.torn_tail.is_some() || state.unterminated_tail {
+            return Err(HarnessError::SessionInvalid(
+                "journal is open or incomplete".into(),
+            ));
+        }
+        let mut out = Vec::new();
+        let mut offset = 0;
+        for raw in bytes.split_inclusive(|b| *b == b'\n') {
+            if let Some(line) = decode_line(raw, offset)? {
+                out.push(line.record);
             }
             offset += raw.len();
         }
@@ -977,6 +1172,56 @@ impl SessionStore {
         Ok((j, state))
     }
 
+    /// Pin one exact byte snapshot under the session writer lock. The boundary
+    /// check and digest are derived from the same read, not separate lookups.
+    pub(crate) fn recovery_snapshot(
+        &self,
+        session_id: &str,
+        _lock: &SessionLock,
+    ) -> Result<(SessionState, Vec<Record>, String), HarnessError> {
+        let path = self.path(session_id)?;
+        let mut file = crate::private::open_read(&self.home, &path)?;
+        self.check_link(&file, &path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let state = parse_state(&bytes)?;
+        self.check_identity(&state, session_id)?;
+        let records = records_from_bytes(&bytes)?;
+        Ok((state, records, crate::instructions::sha256_hex(&bytes)))
+    }
+
+    /// Recovery never repairs a journal. Check the fingerprint on the exact
+    /// descriptor that will receive records while the writer lock is held.
+    pub(crate) fn open_for_recovery(
+        &self,
+        session_id: &str,
+        _lock: &SessionLock,
+        expected_sha256: &str,
+    ) -> Result<(Journal, SessionState), HarnessError> {
+        let path = self.path(session_id)?;
+        let mut file = crate::private::open_read_append(&self.home, &path)?;
+        self.check_link(&file, &path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if crate::instructions::sha256_hex(&bytes) != expected_sha256 {
+            return Err(HarnessError::SessionInvalid(
+                "the recovery journal changed before opening its writer".into(),
+            ));
+        }
+        let state = parse_state(&bytes)?;
+        self.check_identity(&state, session_id)?;
+        if state.torn_tail.is_some() || state.unterminated_tail {
+            return Err(HarnessError::SessionInvalid(
+                "supervised recovery cannot repair an incomplete journal".into(),
+            ));
+        }
+        let journal = Journal {
+            file: std::sync::Arc::new(std::sync::Mutex::new(file)),
+            path,
+        };
+        Ok((journal, state))
+    }
+
     /// Is another live process holding this session's lock right now?
     /// Read-only: it never creates the lock file (no file = no writer) and
     /// takes nothing it does not release immediately. Advisory and racy by
@@ -989,7 +1234,10 @@ impl SessionStore {
             Err(e) => return Err(HarnessError::LockUnreadable(e.to_string())),
         };
         match f.try_lock_shared() {
-            Ok(()) => Ok(false),
+            Ok(()) => {
+                f.unlock()?;
+                Ok(false)
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(true),
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
@@ -1010,6 +1258,24 @@ impl SessionStore {
             .unwrap_or(0)
     }
 
+    /// Hold a stopped session's existing lock against concurrent runs. This
+    /// opens read-only and does not create, truncate or change its PID marker.
+    pub(crate) fn lock_existing_for_read(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionLock, HarnessError> {
+        let path = self.path(session_id)?.with_extension("lock");
+        let mut file = crate::private::open_read(&self.home, &path)?;
+        self.check_link(&file, &path)?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(SessionLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(HarnessError::SessionLocked(holder_pid(&mut file)))
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
     /// Exclusive advisory lock (`flock`, via `File::try_lock`) held for the
     /// lifetime of the returned guard, so two live runs cannot interleave one
     /// journal. The kernel releases it when the process exits, so there is no
@@ -1024,9 +1290,10 @@ impl SessionStore {
         let mut f = crate::private::open_lock(&self.home, &lp)?;
         match f.try_lock() {
             Ok(()) => {
-                f.set_len(0)?;
-                let _ = write!(f, "{}", std::process::id());
-                Ok(SessionLock { _file: f })
+                let mut guard = SessionLock { _file: f };
+                guard._file.set_len(0)?;
+                let _ = write!(guard._file, "{}", std::process::id());
+                Ok(guard)
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 Err(HarnessError::SessionLocked(holder_pid(&mut f)))
@@ -1068,6 +1335,16 @@ pub struct SessionLock {
     _file: File,
 }
 
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // flock follows the open file description. A concurrent child spawn
+        // can briefly share it before close-on-exec, so closing just our File
+        // is not enough to release the lock promptly on normal completion.
+        // Never remove the lock file or unlock before the owning guard drops.
+        let _ = self._file.unlock();
+    }
+}
+
 pub struct Journal {
     file: std::sync::Arc<std::sync::Mutex<File>>,
     path: PathBuf,
@@ -1088,6 +1365,21 @@ impl Journal {
         })
     }
 
+    /// Use the already-verified read/append descriptor, rather than resolving
+    /// the journal path again to build supervised recovery history.
+    pub(crate) fn recovery_records(&self) -> Result<Vec<Record>, HarnessError> {
+        let mut bytes = Vec::new();
+        {
+            let mut file = self
+                .file
+                .lock()
+                .map_err(|_| HarnessError::Journal("journal writer poisoned".into()))?;
+            file.rewind()?;
+            file.read_to_end(&mut bytes)?;
+        }
+        records_from_bytes(&bytes)
+    }
+
     pub fn append(&mut self, r: &Record) -> Result<(), HarnessError> {
         let mut s = serde_json::to_string(&Line {
             ts_ms: now_ms(),
@@ -1103,6 +1395,14 @@ impl Journal {
         file.sync_data()?;
         Ok(())
     }
+}
+
+/// Bounded read-only session data for an operator display.
+pub struct SessionDisplaySnapshot {
+    pub state: SessionState,
+    pub records: Vec<(u128, Record)>,
+    /// A writer was seen around the read; not a guarantee it is still live.
+    pub writer_live: bool,
 }
 
 /// One run's lifecycle as derived from the journal (see [`derive_runs`]).
@@ -1402,6 +1702,18 @@ fn decode_line(raw: &[u8], offset: usize) -> Result<Option<Line>, HarnessError> 
     })
 }
 
+fn records_from_bytes(bytes: &[u8]) -> Result<Vec<Record>, HarnessError> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for raw in bytes.split_inclusive(|b| *b == b'\n') {
+        if let Some(line) = decode_line(raw, offset)? {
+            out.push(line.record);
+        }
+        offset += raw.len();
+    }
+    Ok(out)
+}
+
 fn parse_state(bytes: &[u8]) -> Result<SessionState, HarnessError> {
     let mut st = SessionState::default();
     let mut scan = Scan::default();
@@ -1427,6 +1739,13 @@ fn parse_state(bytes: &[u8]) -> Result<SessionState, HarnessError> {
         return Err(HarnessError::SessionInvalid(
             "journal has no session_started header".into(),
         ));
+    }
+    if st
+        .forked_from
+        .as_ref()
+        .is_some_and(|lineage| st.records < lineage.context_messages.saturating_add(2))
+    {
+        return Err(corrupt(0, "incomplete inherited fork context"));
     }
     let Scan {
         resolved,
@@ -1476,8 +1795,28 @@ fn apply(
     scan: &mut Scan,
     offset: usize,
 ) -> Result<(), HarnessError> {
+    if st.forked_from.as_ref().is_some_and(|lineage| {
+        st.records <= lineage.context_messages.saturating_add(2)
+            && !matches!(r, Record::ForkContext { .. })
+    }) {
+        return Err(corrupt(
+            offset,
+            "inherited fork context must precede live records",
+        ));
+    }
     match r {
-        Record::ProviderDispatch { .. }
+        Record::GoalBound { .. }
+        | Record::GoalTeamBound { .. }
+        | Record::GoalReviewerDispatchReserved { .. }
+        | Record::GoalReviewerReceipt { .. }
+        | Record::GoalReviewerReadReserved { .. }
+        | Record::GoalReviewerObserved { .. }
+        | Record::GoalEvidence { .. }
+        | Record::GoalReserved { .. }
+        | Record::GoalDisposition { .. }
+        | Record::ProviderDispatch { .. }
+        | Record::RunControlEnabled { .. }
+        | Record::DelegationCheckpointUsage { .. }
         | Record::GroupState { .. }
         | Record::DelegationEnvelope { .. }
         | Record::DelegationCharge { .. }
@@ -1542,6 +1881,29 @@ fn apply(
                 "record before session_started".into(),
             ))
         }
+        Record::SessionForked { lineage } => {
+            if st.records != 2
+                || !valid_session_id(&lineage.parent_session_id)
+                || lineage.parent_session_id == st.session_id
+                || lineage.parent_record == 0
+                || lineage.context_messages == 0
+            {
+                return Err(corrupt(offset, "invalid fork lineage"));
+            }
+            st.forked_from = Some(lineage);
+        }
+        Record::ForkContext { message } => {
+            let Some(lineage) = &st.forked_from else {
+                return Err(corrupt(offset, "inherited context without fork lineage"));
+            };
+            if st.records > lineage.context_messages.saturating_add(2)
+                || st.messages.len() >= lineage.context_messages
+                || matches!(message, Message::System { .. })
+            {
+                return Err(corrupt(offset, "unexpected inherited fork context"));
+            }
+            st.messages.push(message);
+        }
         Record::InstructionsChanged { new_sha256, .. } => st.system_sha256 = new_sha256,
         Record::SkillsDiscovered { .. } => {}
         Record::GrantsChanged {
@@ -1552,6 +1914,27 @@ fn apply(
             st.grants_recorded = true;
             st.grants_workspace = new_workspace;
             st.grants_tools = new_tools;
+        }
+        Record::ApprovalRequested {
+            run_id,
+            attempt_id,
+            check_id,
+            ..
+        } => {
+            if st.open_run.as_deref() != Some(run_id.as_str())
+                || !scan.pending.iter().rev().any(|entry| {
+                    entry.run_id == run_id
+                        && entry.attempt_id == attempt_id
+                        && entry.check_id == check_id
+                })
+                || scan.attempted.contains(&attempt_id)
+                || scan.resolved.contains(&attempt_id)
+            {
+                return Err(corrupt(
+                    offset,
+                    "approval_requested does not identify an open pending attempt",
+                ));
+            }
         }
         Record::ApprovalDecision { attempt_id, .. } => {
             if !scan.known.contains(&attempt_id) {
@@ -1669,6 +2052,15 @@ fn apply(
         Record::BeforeStopCheck {
             run_id, check_id, ..
         } => st.pending_check = Some((run_id, check_id)),
+        Record::GoalDecision {
+            decision, feedback, ..
+        } => {
+            if decision == "continue" {
+                if let Some(content) = feedback {
+                    st.messages.push(Message::User { content });
+                }
+            }
+        }
         Record::BeforeStopDecision {
             check_id,
             decision,
@@ -1724,7 +2116,7 @@ pub fn linked_session_files(home: &Path) -> Result<Vec<PathBuf>, String> {
                 base.stat_nofollow(&agent_rel)
                     .map_err(|e| unverifiable(&home.join(&agent_rel), e))?
                     .0
-                    == libc::S_IFDIR
+                    == libc::S_IFDIR as u32
             }
             _ => false,
         };
@@ -1745,7 +2137,7 @@ pub fn linked_session_files(home: &Path) -> Result<Vec<PathBuf>, String> {
             let (ty, nlink) = base
                 .stat_nofollow(&rel)
                 .map_err(|e| unverifiable(&home.join(&rel), e))?;
-            if ty != libc::S_IFDIR && nlink > 1 {
+            if ty != libc::S_IFDIR as u32 && nlink > 1 {
                 out.push(home.join(rel));
             }
         }
@@ -1769,6 +2161,34 @@ mod lock_pid_tests {
             other => panic!("expected SessionLocked, got {:?}", other.err()),
         }
         drop(held);
+    }
+
+    #[test]
+    fn dropping_the_guard_releases_the_lock_with_a_descriptor_alias_open() {
+        let d = tempfile::tempdir().unwrap();
+        let st = SessionStore::new(d.path(), "tester");
+        let session = "session-0001";
+        for shared in [false, true] {
+            let writer = st.lock(session).unwrap();
+            let held = if shared {
+                drop(writer);
+                st.lock_existing_for_read(session).unwrap()
+            } else {
+                writer
+            };
+            // dup shares the flock's open file description, just like the
+            // short interval before a concurrent spawn execs its child.
+            let alias = held._file.try_clone().unwrap();
+            assert!(matches!(
+                st.lock(session),
+                Err(HarnessError::SessionLocked(_))
+            ));
+            drop(held);
+            let next = st.lock(session).expect("the old guard has finished");
+            drop(alias);
+            assert!(st.writer_live(session).unwrap());
+            drop(next);
+        }
     }
 
     #[test]

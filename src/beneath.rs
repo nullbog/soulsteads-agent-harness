@@ -113,6 +113,11 @@ fn mkdirat(dirfd: RawFd, name: &CStr, mode: u32) -> io::Result<()> {
 }
 
 impl Dir {
+    /// Metadata for this already-open directory, not a second path lookup.
+    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        File::from(self.fd.try_clone()?).metadata()
+    }
+
     /// Open the base directory. The base path is resolved normally (it is the
     /// operator-granted root, not model- or attacker-supplied input).
     pub fn open_base(path: &Path) -> io::Result<Dir> {
@@ -123,11 +128,31 @@ impl Dir {
         Ok(Dir { fd: f.into() })
     }
 
+    /// Open another owned descriptor for this verified directory.
+    pub(crate) fn dup_fd(&self) -> io::Result<OwnedFd> {
+        self.fd.try_clone()
+    }
+
     /// Resolve `rel` as a directory beneath `self`. With `create_mode`, missing
     /// directories are created (`mkdirat`) and then re-opened without following
     /// symlinks, so a component swapped in between is refused, not followed.
     pub fn walk(&self, rel: &Path, create_mode: Option<u32>) -> io::Result<Dir> {
         self.walk_components(&components(rel)?, create_mode)
+    }
+
+    /// Create a private directory chain and persist each child entry before
+    /// descending. Sync even existing entries: an earlier attempt may have
+    /// created them but failed before its sync completed.
+    pub(crate) fn walk_durable(&self, rel: &Path, mode: u32) -> io::Result<Dir> {
+        let names = components(rel)?;
+        let empty = Path::new("");
+        let mut current = self.walk(empty, None)?;
+        for name in names {
+            let child = current.walk(Path::new(name), Some(mode))?;
+            current.sync(empty)?;
+            current = child;
+        }
+        Ok(current)
     }
 
     fn walk_components(&self, comps: &[&OsStr], create_mode: Option<u32>) -> io::Result<Dir> {
@@ -220,7 +245,14 @@ impl Dir {
         while out.len() < limit {
             // SAFETY: errno is thread-local; it is cleared so a NULL return can
             // be told apart (end of stream vs error).
-            unsafe { *libc::__errno_location() = 0 };
+            #[cfg(target_os = "linux")]
+            unsafe {
+                *libc::__errno_location() = 0
+            };
+            #[cfg(target_os = "macos")]
+            unsafe {
+                *libc::__error() = 0
+            };
             // SAFETY: `dirp` is a valid open DIR* until closedir; the returned
             // dirent is only read before the next readdir call on this stream.
             let ent = unsafe { libc::readdir(dirp) };
@@ -282,7 +314,7 @@ impl Dir {
         if r != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok((st.st_mode & libc::S_IFMT, st.st_nlink as u64))
+        Ok(((st.st_mode & libc::S_IFMT) as u32, st.st_nlink as u64))
     }
 
     /// `fsync` the directory at `rel` (so a created entry survives a crash).
@@ -297,6 +329,7 @@ impl Dir {
         let (from, to) = (cname(from)?, cname(to)?);
         // SAFETY: `d.fd` is a live directory descriptor and both names are valid
         // NUL-terminated strings for the duration of the call.
+        #[cfg(target_os = "linux")]
         let r = unsafe {
             libc::renameat2(
                 d.as_raw_fd(),
@@ -306,7 +339,30 @@ impl Dir {
                 libc::RENAME_NOREPLACE,
             )
         };
+        #[cfg(target_os = "macos")]
+        let r = unsafe {
+            libc::renameatx_np(
+                d.as_raw_fd(),
+                from.as_ptr(),
+                d.as_raw_fd(),
+                to.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
         if r == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Atomically replace a directory entry without following either name.
+    pub(crate) fn rename_replace(&self, dir: &Path, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        let d = self.walk(dir, None)?;
+        let (from, to) = (cname(from)?, cname(to)?);
+        // SAFETY: live directory fd and two live NUL-terminated names.
+        if unsafe { libc::renameat(d.as_raw_fd(), from.as_ptr(), d.as_raw_fd(), to.as_ptr()) } == 0
+        {
             Ok(())
         } else {
             Err(io::Error::last_os_error())

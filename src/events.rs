@@ -78,6 +78,12 @@ pub enum Event {
         skills: Vec<Value>,
         diagnostics: Vec<crate::skills::Diagnostic>,
     },
+    /// Metadata for an explicit goal readback that did not admit a model run.
+    GoalStatus {
+        goal_id: String,
+        disposition: crate::journal::goals::Disposition,
+        reason: Option<String>,
+    },
     RunStarted {
         system_sha256: String,
     },
@@ -87,6 +93,10 @@ pub enum Event {
     },
     ModelRequest {
         turn: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        requested_reasoning_effort: Option<crate::reasoning::ReasoningEffort>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_effort_reason: Option<crate::reasoning::ReasoningReason>,
         messages: usize,
         tools: usize,
     },
@@ -253,6 +263,14 @@ pub struct Envelope {
 
 pub trait EventSink: Send + Sync {
     fn emit(&self, env: &Envelope);
+
+    #[doc(hidden)]
+    fn wants_goal_view(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn goal_view(&self, _view: crate::goal::view::GoalView) {}
 }
 
 pub struct NullSink;

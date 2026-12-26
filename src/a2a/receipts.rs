@@ -19,6 +19,8 @@ struct SendArguments {
     brief: String,
     #[serde(rename = "return_immediately", default)]
     _return_immediately: bool,
+    #[serde(default)]
+    workboard: Option<super::workboard::Target>,
 }
 
 #[derive(Deserialize)]
@@ -26,8 +28,23 @@ struct SendArguments {
 struct PeerReceipt {
     task_id: String,
     state: String,
+    #[serde(default)]
+    peer_context_sha256: Option<String>,
+    #[serde(default, rename = "peer_workboard_delivery_verified")]
+    _peer_workboard_delivery_verified: Option<bool>,
     #[serde(rename = "untrusted_peer_text", default)]
     _peer_text: String,
+}
+
+impl PeerReceipt {
+    fn context_binding(&self) -> Option<&str> {
+        self.peer_context_sha256.as_deref().filter(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -81,7 +98,10 @@ impl Resolution {
 impl Send {
     fn new(run_id: &str, call: ToolCall) -> Option<Self> {
         let args: SendArguments = serde_json::from_str(&call.arguments).ok()?;
-        if !valid_a2a_alias(&args.peer) || !valid_brief(&args.brief) {
+        if !valid_a2a_alias(&args.peer)
+            || !valid_brief(&args.brief)
+            || args.workboard.is_some_and(|target| !target.valid())
+        {
             return None;
         }
         Some(Self {
@@ -129,15 +149,20 @@ fn native_id(id: &str) -> bool {
     id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()
 }
 
-fn correlate(
-    store: &SessionStore,
-    session_id: &str,
-) -> Result<(Coverage, HashMap<String, Send>), HarnessError> {
+struct Evidence {
+    coverage: Coverage,
+    sends: HashMap<String, Send>,
+    grants: Vec<String>,
+    endings: HashMap<String, String>,
+}
+
+fn correlate(store: &SessionStore, session_id: &str) -> Result<Evidence, HarnessError> {
     let mut proposals = HashSet::new();
     let mut premature = HashSet::new();
     let mut sends = HashMap::<String, Send>::new();
     let mut grants = Vec::new();
-    let coverage = store.visit_evidence_prefix(session_id, |record, offset, raw| {
+    let mut endings = HashMap::new();
+    let coverage = store.visit_evidence_prefix(session_id, |record, _, offset, raw| {
         let event_id = match &record {
             Record::ApprovalDecision { attempt_id, .. }
             | Record::ToolAttempt { attempt_id, .. }
@@ -152,6 +177,12 @@ fn correlate(
         match record {
             Record::SessionStarted { tools, .. } => grants = tools.unwrap_or_default(),
             Record::GrantsChanged { new_tools, .. } => grants = new_tools,
+            Record::RunFinished { run_id, status, .. } => {
+                endings
+                    .entry(run_id)
+                    .and_modify(|recorded| *recorded = "ambiguous".into())
+                    .or_insert(status);
+            }
             Record::AssistantMessage {
                 run_id,
                 tool_calls,
@@ -263,33 +294,146 @@ fn correlate(
             "A2A receipt inspection cannot correlate evidence across an oversized record".into(),
         ));
     }
-    Ok((coverage, sends))
+    Ok(Evidence {
+        coverage,
+        sends,
+        grants,
+        endings,
+    })
 }
 
-/// A read needs a complete journal observation and a successful, correlated
-/// send in this session to the same pinned peer. The operator's bounded display
-/// can show partial evidence, but partial evidence is not authority to read.
-pub(super) fn authorizes(
+/// Bind a read to the complete, correlated send receipt for this session,
+/// configured peer, and task. An old receipt remains visible offline, but
+/// without a context binding it cannot authorize a new worker read.
+pub(super) fn read_context_binding(
     store: &SessionStore,
     session_id: &str,
     peer: &str,
     peer_pin: &str,
     task_id: &str,
-) -> Result<bool, HarnessError> {
-    let (coverage, sends) = correlate(store, session_id)?;
-    Ok(coverage.omitted_tail_bytes == 0
-        && sends.values().any(|send| {
-            !send.conflicted
-                && send.peer == peer
-                && send.peer_pin.as_deref() == Some(peer_pin)
-                && matches!(&send.result, Some((_, Resolution::Receipt(receipt))) if receipt.task_id == task_id)
-        }))
+) -> Result<Option<String>, HarnessError> {
+    let Evidence {
+        coverage, sends, ..
+    } = correlate(store, session_id)?;
+    if coverage.omitted_tail_bytes != 0 {
+        return Ok(None);
+    }
+    let mut binding: Option<&str> = None;
+    for send in sends.values() {
+        if send.peer != peer || send.peer_pin.as_deref() != Some(peer_pin) {
+            continue;
+        }
+        let Some((_, Resolution::Receipt(receipt))) = &send.result else {
+            continue;
+        };
+        if receipt.task_id != task_id {
+            continue;
+        }
+        if send.conflicted {
+            return Ok(None);
+        }
+        let Some(candidate) = receipt.context_binding() else {
+            return Ok(None);
+        };
+        if binding.is_some_and(|prior| prior != candidate) {
+            return Ok(None);
+        }
+        binding = Some(candidate);
+    }
+    Ok(binding.map(str::to_owned))
+}
+
+pub(crate) struct Reconciliation {
+    pub(crate) peer: String,
+    pub(crate) run_id: String,
+    pub(crate) task_id: String,
+    pub(crate) context_sha256: String,
+    pub(crate) receipt_offset: usize,
+    pub(crate) receipt_sha256: String,
+}
+
+pub(crate) fn reconciliation(
+    store: &SessionStore,
+    session: &str,
+    attempt: &str,
+    current_peers: &std::collections::BTreeMap<String, crate::config::A2aPeerConfig>,
+) -> Result<Reconciliation, HarnessError> {
+    let error = HarnessError::A2aReadback;
+    if !native_id(attempt) {
+        return Err(error("attempt_invalid: use the exact Harness attempt UUID"));
+    }
+    let Evidence {
+        coverage,
+        sends,
+        grants,
+        endings,
+    } = correlate(store, session)?;
+    if coverage.omitted_tail_bytes != 0 {
+        return Err(error(
+            "journal_incomplete: a complete coordinator journal is required",
+        ));
+    }
+    let send = sends
+        .get(attempt)
+        .filter(|send| send.approval.is_some() && send.attempt.is_some())
+        .ok_or_else(|| {
+            error("dispatch_missing: the attempt is not an approved independent A2A send")
+        })?;
+    match endings.get(&send.run_id).map(String::as_str) {
+        Some("cancelled") => {
+            return Err(error("parent_cancelled: the coordinator run was cancelled"))
+        }
+        Some("ambiguous") => {
+            return Err(error(
+                "dispatch_unknown: the coordinator run has conflicting ending records",
+            ))
+        }
+        _ => {}
+    }
+    if send.conflicted {
+        return Err(error(
+            "dispatch_unknown: the journal has conflicting dispatch evidence",
+        ));
+    }
+    let peer = current_peers
+        .get(&send.peer)
+        .ok_or_else(|| error("peer_changed: the original peer alias is no longer configured"))?;
+    let pin = peer.identity(&send.peer);
+    if send.peer_pin.as_deref() != Some(&pin) {
+        return Err(error(
+            "peer_changed: the configured peer is not the recorded dispatch peer",
+        ));
+    }
+    if !grants.contains(&pin)
+        || !grants.iter().any(|grant| grant == SEND_TOOL)
+        || !grants.iter().any(|grant| grant == super::GET_TOOL)
+    {
+        return Err(error(
+            "grant_revoked: the current journal grant no longer permits reconciliation",
+        ));
+    }
+    let Some((receipt_ref, Resolution::Receipt(receipt))) = &send.result else {
+        return Err(error("dispatch_unknown: no successful send acknowledgement was recorded; no resend attempted"));
+    };
+    let context_sha256 = receipt.context_binding().ok_or_else(|| {
+        error("receipt_unbound: the historical receipt has no peer context binding")
+    })?;
+    Ok(Reconciliation {
+        peer: send.peer.clone(),
+        run_id: send.run_id.clone(),
+        task_id: receipt.task_id.clone(),
+        context_sha256: context_sha256.into(),
+        receipt_offset: receipt_ref.record_offset,
+        receipt_sha256: receipt_ref.record_sha256.clone(),
+    })
 }
 
 /// An offline view of genuine A2A sends in one explicitly selected session.
 /// This reads the existing bounded prefix and exposes only whitelisted data.
 pub fn inspect(store: &SessionStore, session_id: &str) -> Result<Value, HarnessError> {
-    let (coverage, sends) = correlate(store, session_id)?;
+    let Evidence {
+        coverage, sends, ..
+    } = correlate(store, session_id)?;
     let mut attempts: Vec<_> = sends
         .into_iter()
         .filter_map(|(id, send)| send.project(id))
@@ -357,28 +501,68 @@ mod tests {
     fn task_readback_requires_the_matching_complete_receipt() {
         let pin = format!("a2a_peer:reviewer@{}", "a".repeat(64));
         let grants = [SEND_TOOL, pin.as_str()];
-        let (_home, store) = journal_with_grants(chain(ATTEMPT), &grants);
-        let lets_read = |store: &SessionStore| {
-            authorizes(store, SESSION, "reviewer", &pin, "known-task").unwrap()
+        let context = "c".repeat(64);
+        let other_context = "d".repeat(64);
+        let bound = |id: &str, digest: &str| {
+            let mut rows = chain(id);
+            rows[3]["content"] = json!(json!({
+                "task_id": "known-task", "state": "TASK_STATE_WORKING",
+                "peer_context_sha256": digest,
+            })
+            .to_string());
+            rows
         };
-        assert!(lets_read(&store));
-        assert!(!authorizes(&store, SESSION, "other", &pin, "known-task").unwrap());
-        assert!(!authorizes(&store, SESSION, "reviewer", &pin, "other-task").unwrap());
+        let (_home, store) = journal_with_grants(bound(ATTEMPT, &context), &grants);
+        let lets_read = |store: &SessionStore| {
+            read_context_binding(store, SESSION, "reviewer", &pin, "known-task").unwrap()
+        };
+        assert_eq!(lets_read(&store), Some(context.clone()));
+        for (alias, fingerprint, task) in [
+            ("other", pin.clone(), "known-task"),
+            ("reviewer", pin.clone(), "other-task"),
+        ] {
+            assert_eq!(
+                read_context_binding(&store, SESSION, alias, &fingerprint, task).unwrap(),
+                None
+            );
+        }
         let changed_pin = format!("a2a_peer:reviewer@{}", "b".repeat(64));
-        assert!(!authorizes(&store, SESSION, "reviewer", &changed_pin, "known-task").unwrap());
-
+        assert_eq!(
+            read_context_binding(&store, SESSION, "reviewer", &changed_pin, "known-task").unwrap(),
+            None
+        );
         let (_empty, store) = journal_with_grants([], &grants);
-        assert!(!lets_read(&store));
-        let (_unpinned, store) = journal(chain(ATTEMPT));
-        assert!(!lets_read(&store));
-        let mut incomplete = chain(ATTEMPT);
+        assert_eq!(lets_read(&store), None);
+        let (_unpinned, store) = journal(bound(ATTEMPT, &context));
+        assert_eq!(lets_read(&store), None);
+        let (_historical, store) = journal_with_grants(chain(ATTEMPT), &grants);
+        assert_eq!(lets_read(&store), None);
+        assert_eq!(
+            inspect(&store, SESSION).unwrap()["attempts"][0]["task_id"],
+            "known-task"
+        );
+        let mut incomplete = bound(ATTEMPT, &context);
         incomplete[3]["truncated"] = json!(true);
         let (_truncated, store) = journal_with_grants(incomplete, &grants);
-        assert!(!lets_read(&store));
+        assert_eq!(lets_read(&store), None);
         let extra = (0..MAX_RECORDS).map(|_| json!({"kind":"run_admitted","run_id":RUN}));
         let (_out_of_bounds, store) =
-            journal_with_grants(chain(ATTEMPT).into_iter().chain(extra), &grants);
-        assert!(!lets_read(&store));
+            journal_with_grants(bound(ATTEMPT, &context).into_iter().chain(extra), &grants);
+        assert_eq!(lets_read(&store), None);
+        let another = "cfeb2b4d-f01a-400d-a090-86f582dcf6e1";
+        for (digest, expected) in [
+            (context.as_str(), Some(context.clone())),
+            (other_context.as_str(), None),
+            ("invalid-hash", None),
+        ] {
+            let (_repeat, store) = journal_with_grants(
+                bound(ATTEMPT, &context)
+                    .into_iter()
+                    .chain(bound(another, digest)),
+                &grants,
+            );
+            assert_eq!(lets_read(&store), expected);
+        }
     }
 
     #[test]

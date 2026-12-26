@@ -16,6 +16,7 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "run_command",
     "session_search",
     "session_read",
+    crate::tools::local_memory::NAME,
     "delegate",
     "delegate_group",
     "child_start",
@@ -36,6 +37,8 @@ pub const KNOWN_TOOLS: &[&str] = &[
 /// granted together or not at all.
 pub const JOB_TOOLS: [&str; 4] = ["job_start", "job_status", "job_wait", "job_cancel"];
 const MAX_INSTRUCTION_FILE: u64 = 64 * 1024;
+
+pub use crate::tools::local_memory::Config as MemoryConfig;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,10 +66,17 @@ pub struct Config {
     /// Named operator-pinned peers for CLI readback and separately granted sends.
     #[serde(default)]
     pub a2a_peers: std::collections::BTreeMap<String, A2aPeerConfig>,
+    /// Optional purpose hints for selecting an already configured A2A peer.
+    /// Hints are not grants or a dispatcher and never select an endpoint.
+    #[serde(default)]
+    pub a2a_preferences: std::collections::BTreeMap<String, String>,
     /// Subprocess execution for the `run_command` tool. Only consulted when
     /// `run_command` is in `grants.tools`; then it is REQUIRED.
     #[serde(default)]
     pub commands: Option<CommandsConfig>,
+    /// Explicit local recall only. No memory writer is supported.
+    #[serde(default)]
+    pub memory: Option<MemoryConfig>,
     /// Opt-in kernel identity isolation for the foreground command path.
     #[serde(default)]
     pub trusted_launch: Option<crate::trusted_launch::TrustedLaunch>,
@@ -74,9 +84,22 @@ pub struct Config {
     /// behaves exactly as before hooks existed.
     #[serde(default)]
     pub hooks: HooksConfig,
+    /// Optional authoritative goal check; does not grant tools.
+    #[serde(default)]
+    pub goal: Option<crate::goal::GoalConfig>,
+    #[serde(default)]
+    pub observation: ObservationConfig,
     /// Operator-admitted single native child; absent means unavailable.
     #[serde(default)]
     pub delegation: Option<crate::engine::delegation::DelegationConfig>,
+}
+
+/// Optional observational journal metadata. Never grants tools or answers an approval.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationConfig {
+    #[serde(default)]
+    pub approval_waits: bool,
 }
 
 /// Operator-configured lifecycle hooks. No external code is loaded or run.
@@ -87,6 +110,9 @@ pub struct HooksConfig {
     pub before_stop: Option<BeforeStopConfig>,
     #[serde(default)]
     pub before_tool: BeforeToolConfig,
+    /// Enables the explicit offline approval evaluator, never the run loop.
+    #[serde(default)]
+    pub approval_shadow: Option<crate::approval_shadow::ShadowConfig>,
 }
 
 /// Approval floors keyed by the harness's tool effect classification. Omission
@@ -566,8 +592,18 @@ pub struct A2aConfig {
     /// Open SSE streams at once.
     pub max_streams: usize,
     /// Seconds a request may take to arrive, and a blocking `SendMessage` may
-    /// wait before it answers with the still-working task.
+    /// wait for a terminal result before signaling a blocking wait timeout.
     pub request_timeout_secs: u64,
+    /// Dedicated Workboard listener: every inbound task must bind a project issue.
+    pub workboard: Option<A2aWorkboardConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct A2aWorkboardConfig {
+    pub server: String,
+    pub project: String,
+    pub require_approval: bool,
 }
 
 impl Default for A2aConfig {
@@ -584,6 +620,7 @@ impl Default for A2aConfig {
             max_contexts: 1000,
             max_streams: 8,
             request_timeout_secs: 120,
+            workboard: None,
         }
     }
 }
@@ -751,6 +788,48 @@ fn deny_mode() -> crate::policy::ApprovalMode {
     crate::policy::ApprovalMode::Deny
 }
 
+/// An operator-selected encrypted OAuth slot. This type contains paths and
+/// names only; credential values are never TOML inputs.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuthSlotConfig {
+    pub home: PathBuf,
+    pub pins: PathBuf,
+    pub key_file: PathBuf,
+    pub issuer_credential: PathBuf,
+    pub slot: String,
+    pub tool: String,
+}
+
+/// Explicit, bounded opt-in for the draft `io.modelcontextprotocol/files`
+/// inline-upload extension. It intentionally admits no paths, filenames,
+/// targets, or out-of-band transfer.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InlineFilesConfig {
+    /// Must be true to expose the operator-only `mcp-upload` CLI route.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Local decoded-byte ceiling for the one stdin-provided inline file.
+    pub max_inline_bytes: usize,
+}
+
+pub const MAX_INLINE_FILE_BYTES: usize = 1024 * 1024;
+
+impl InlineFilesConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Err("inline_files.enabled must be true when the table is present".into());
+        }
+        if !(1..=MAX_INLINE_FILE_BYTES).contains(&self.max_inline_bytes) {
+            return Err(format!(
+                "inline_files.max_inline_bytes must be 1..={MAX_INLINE_FILE_BYTES}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// One operator-configured (or ACP-client-supplied) MCP server.
 ///
 /// A stdio server is an arbitrary subprocess run with the operator's OS
@@ -786,6 +865,7 @@ pub struct McpServerConfig {
     /// trusted for this server (the platform roots are not consulted). There is
     /// no option to accept invalid certificates.
     pub ca_file: Option<PathBuf>,
+    pub oauth_slot: Option<McpOAuthSlotConfig>,
     /// Mode for server tools not listed in `tools`. Default `deny` (fail
     /// closed): such tools are not even shown to the model.
     #[serde(default = "deny_mode")]
@@ -797,6 +877,20 @@ pub struct McpServerConfig {
     /// server. Default false preserves the legacy MCP tool-only surface.
     #[serde(default)]
     pub skills: bool,
+    /// Revalidate the exposed tool against the live list immediately before dispatch.
+    /// The startup catalog remains the maximum set offered to this model.
+    #[serde(default)]
+    pub refresh_before_call: bool,
+    /// Offer schemas on demand. An explicit false opts into eager exposure.
+    pub defer_tools: Option<bool>,
+    /// Opt an operator-managed MCP server into foreground Tasks.
+    /// Requires modern negotiation, and task state never persists.
+    #[serde(default)]
+    pub tasks: bool,
+    /// Explicit operator-only draft inline upload route. The bytes come from
+    /// the CLI's bounded stdin reader; this configuration never accepts paths.
+    #[serde(default)]
+    pub inline_files: Option<InlineFilesConfig>,
     #[serde(skip)]
     pub source: McpSource,
     /// Set by the harness (never from config) when `run_command` is granted:
@@ -806,6 +900,10 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
+    pub(crate) fn defers_tools(&self) -> bool {
+        self.defer_tools.unwrap_or(true)
+    }
+
     pub fn validate(&self) -> Result<(), HarnessError> {
         let bad = |m: String| HarnessError::mcp(&self.name, "mcp_invalid_config", m);
         let n = &self.name;
@@ -816,6 +914,31 @@ impl McpServerConfig {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         {
             return Err(bad("name must be 1-24 chars of [a-z0-9-]".into()));
+        }
+        if let Some(oauth) = &self.oauth_slot {
+            use crate::policy::ApprovalMode;
+            if self.source != McpSource::Operator
+                || self.transport != McpTransport::Http
+                || self.ca_file.is_none()
+                || self.header_name.is_some()
+                || self.header_value_env.is_some()
+                || self.skills
+                || self.tasks
+                || self.inline_files.is_some()
+                || self.default_approval != ApprovalMode::Deny
+                || self.tools.len() != 1
+                || !matches!(
+                    self.tools.get(&oauth.tool),
+                    Some(ApprovalMode::Ask | ApprovalMode::Allow)
+                )
+            {
+                return Err(bad("OAuth slot requires operator HTTPS with a pinned CA and exactly one explicit tool grant; static auth, default grants, remote skills, inline files, and MCP tasks are excluded".into()));
+            }
+        }
+        if self.tasks && self.source != McpSource::Operator {
+            return Err(bad(
+                "tasks requires an operator-configured MCP server".into()
+            ));
         }
         match self.transport {
             McpTransport::Stdio => {
@@ -882,6 +1005,19 @@ impl McpServerConfig {
                 }
             }
         }
+        if let Some(files) = &self.inline_files {
+            if self.source != McpSource::Operator {
+                return Err(bad(
+                    "inline_files is only available to operator-configured MCP servers".into(),
+                ));
+            }
+            if self.transport != McpTransport::Stdio {
+                return Err(bad(
+                    "inline_files is limited to operator-configured stdio MCP servers".into(),
+                ));
+            }
+            files.validate().map_err(bad)?;
+        }
         for k in self.env.keys().chain(self.env_pass.iter()) {
             if k.is_empty() || k.contains('=') || k.contains('\0') {
                 return Err(bad(format!("invalid environment variable name `{k}`")));
@@ -913,10 +1049,28 @@ impl McpServerConfig {
         if self.skills {
             canon["skills"] = serde_json::json!(true);
         }
+        if self.defer_tools == Some(true) {
+            canon["defer_tools"] = serde_json::json!(true);
+        }
+        if self.refresh_before_call {
+            canon["refresh_before_call"] = serde_json::json!(true);
+        }
+        if self.tasks {
+            canon["tasks"] = serde_json::json!(true);
+        }
+        if let Some(files) = &self.inline_files {
+            canon["inline_files"] = serde_json::json!({
+                "enabled": files.enabled,
+                "max_inline_bytes": files.max_inline_bytes,
+            });
+        }
         // Only present when set, so identities of existing sessions are unchanged.
         // The path (not the file's contents) is what is pinned.
         if let Some(ca) = &self.ca_file {
             canon["ca_file"] = serde_json::json!(ca);
+        }
+        if let Some(oauth) = &self.oauth_slot {
+            canon["oauth_slot"] = serde_json::json!(oauth);
         }
         let h = Sha256::digest(canon.to_string().as_bytes());
         let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
@@ -1079,12 +1233,16 @@ pub struct ProviderConfig {
     pub max_tokens: Option<u32>,
     /// Extra JSON merged into every request body (e.g. server-specific knobs).
     pub extra_body: Option<toml::Table>,
+    /// Operator-declared reasoning levels; omitted preserves the wire body.
+    pub reasoning: Option<crate::reasoning::ReasoningPolicy>,
     /// Seconds allowed to establish a connection.
     pub connect_timeout_secs: Option<u64>,
     /// Request SSE for the working model. Chat Completions emits text deltas.
     /// Responses releases its output after validating the completed event.
     /// Default false.
     pub stream: Option<bool>,
+    /// Opt in to same-run, in-memory Responses encrypted tool continuation.
+    pub responses_encrypted_replay: Option<bool>,
     /// Declare that the configured model accepts inline image content in user
     /// messages. Never probed: a wrong claim
     /// surfaces as the server's own error, with no retry and no fallback.
@@ -1116,6 +1274,8 @@ pub struct Limits {
     /// Allow one retry of an interrupted model stream per uncapped standalone run.
     pub retry_interrupted_stream: bool,
     pub max_tool_calls: u32,
+    /// Permit an explicit exact-run cancellation request from the private local state owner.
+    pub local_run_control: bool,
     pub max_model_response_bytes: usize,
     pub tool_output_max_bytes: usize,
     pub max_write_bytes: usize,
@@ -1128,7 +1288,10 @@ pub struct Limits {
     /// Seconds one MCP `tools/call` may take before it is abandoned as an
     /// unknown-effect attempt.
     pub mcp_call_timeout_secs: u64,
+    /// Maximum admitted tools per server. Admission considers the initial
+    /// pages through the first page that brings the advertised count over it.
     pub mcp_max_tools_per_server: usize,
+    /// Maximum pages in one MCP catalog scan, including guard verification.
     pub mcp_max_list_pages: usize,
     pub mcp_max_description_bytes: usize,
     pub mcp_max_schema_bytes: usize,
@@ -1167,6 +1330,8 @@ pub struct Limits {
     /// With `max_context_bytes` set it must be smaller, so compaction happens
     /// before the request is refused. See README, "Automatic compaction".
     pub auto_compact_bytes: usize,
+    /// Optional model-pinned context estimate for automatic checkpointing.
+    pub model_context: Option<ModelContext>,
     /// Opt-in ceiling on provider-reported tokens (prompt + completion) for a
     /// whole SESSION, summed from its journal across every run, restart, the
     /// `before_stop` checker, compaction and delegation children. Checked
@@ -1185,6 +1350,24 @@ pub struct Limits {
     pub max_images_per_message: usize,
 }
 
+/// Operator-declared window for one exact configured model. Not provider telemetry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelContext {
+    pub model: String,
+    pub window_tokens: usize,
+    pub reserve_output_tokens: u32,
+}
+
+impl ModelContext {
+    pub(crate) fn input_budget(&self, model: &str) -> Option<usize> {
+        (self.model == model).then(|| {
+            self.window_tokens
+                .saturating_sub(self.reserve_output_tokens as usize)
+        })
+    }
+}
+
 impl Limits {
     pub(crate) fn turn_limit_reached(&self, turns: u32) -> bool {
         self.max_turns != 0 && turns >= self.max_turns
@@ -1197,6 +1380,7 @@ impl Default for Limits {
             max_turns: 16,
             retry_interrupted_stream: false,
             max_tool_calls: 64,
+            local_run_control: false,
             max_model_response_bytes: 1 << 20,
             tool_output_max_bytes: 32 * 1024,
             max_write_bytes: 1 << 20,
@@ -1220,6 +1404,7 @@ impl Default for Limits {
             // unless the operator opts in (recommended: 393216).
             max_context_bytes: 0,
             auto_compact_bytes: 0,
+            model_context: None,
             max_session_tokens: 0,
             max_image_bytes: crate::image::DEFAULT_MAX_IMAGE_BYTES,
             max_images_per_message: crate::image::DEFAULT_MAX_IMAGES_PER_MESSAGE,
@@ -1245,9 +1430,14 @@ pub struct Grants {
 pub struct Loaded {
     pub config: Config,
     pub config_dir: PathBuf,
+    /// Digest of the bytes parsed by this load, used to pin a supervised invocation.
+    pub config_sha256: String,
     /// The config file as given (used to keep command write grants away from
     /// it; see `check_command_authority`).
     pub config_file: PathBuf,
+    /// In-memory identity of the exact config bytes loaded from one descriptor.
+    /// Never written to a journal, where its inputs could include credentials.
+    pub source_sha256: String,
 }
 
 impl Config {
@@ -1289,11 +1479,30 @@ impl Config {
                 config.mcp_servers.push(crate::plugins::resolve(home, pin)?);
             }
         }
+        if config
+            .mcp_servers
+            .iter()
+            .any(|mcp| mcp.oauth_slot.is_some())
+        {
+            if config.mcp_servers.len() != 1
+                || config.grants.workspace.is_some()
+                || !config.grants.tools.is_empty()
+                || !config.skills.roots.is_empty()
+                || config.trusted_launch.is_some()
+                || config.a2a.enabled
+                || !config.a2a_peers.is_empty()
+                || config.delegation.is_some()
+            {
+                return Err(HarnessError::Config("OAuth session qualification requires one operator server and no workspace, local tools, skills or trusted launch".into()));
+            }
+        }
         config.validate()?;
         Ok(Loaded {
             config,
             config_dir: dir,
+            config_sha256: crate::instructions::sha256_hex(text.as_bytes()),
             config_file: path.to_path_buf(),
+            source_sha256: crate::instructions::sha256_hex(text.as_bytes()),
         })
     }
 
@@ -1310,6 +1519,61 @@ impl Config {
             ));
         }
         self.provider.kind()?;
+        if let Some(goal) = &self.goal {
+            goal.validate()?;
+            if matches!(goal, crate::goal::GoalConfig::LocalArtifact(_))
+                && (self.grants.workspace.is_none()
+                    || self.grants.tools.is_empty()
+                    || self
+                        .grants
+                        .tools
+                        .iter()
+                        .any(|tool| !crate::goal::local_goal_file_tool(tool))
+                    || !self.mcp_servers.is_empty()
+                    || !self.plugins.is_empty()
+                    || self.delegation.as_ref().is_some_and(|d| d.enabled))
+            {
+                return Err(HarnessError::Config(
+                    "local [goal] requires only scoped file tools, with no MCP, plugins or delegation".into(),
+                ));
+            }
+
+            if let Some(board) = goal.workboard().filter(|board| board.delegate_group) {
+                crate::goal::team::validate(self, board)?;
+            }
+            if let Some(alias) = goal.independent_reviewer() {
+                if !self.a2a_peers.contains_key(alias)
+                    || !self.grants_a2a_send()
+                    || !self.grants_a2a_get()
+                {
+                    return Err(HarnessError::Config("goal.independent_reviewer must name a configured A2A peer with a2a_send and a2a_get_task granted".into()));
+                }
+            }
+            if self
+                .hooks
+                .before_stop
+                .as_ref()
+                .is_some_and(|hook| hook.enabled)
+            {
+                return Err(HarnessError::Config(
+                    "[goal] and enabled [hooks.before_stop] cannot be used together".into(),
+                ));
+            }
+        }
+        if let Some(reasoning) = &self.provider.reasoning {
+            reasoning.validate(&self.provider)?;
+            if reasoning.mode == crate::reasoning::ReasoningMode::Adaptive
+                && !self
+                    .hooks
+                    .before_stop
+                    .as_ref()
+                    .is_some_and(|hook| hook.enabled)
+            {
+                return Err(HarnessError::Config(
+                    "provider.reasoning: adaptive mode requires enabled hooks.before_stop".into(),
+                ));
+            }
+        }
         let mut seen = BTreeSet::new();
         for t in &self.grants.tools {
             if !KNOWN_TOOLS.contains(&t.as_str()) {
@@ -1325,6 +1589,21 @@ impl Config {
                     "grants.approval names `{t}`, which is not in grants.tools"
                 )));
             }
+        }
+        if let Some(memory) = &self.memory {
+            memory.validate()?;
+            crate::tools::local_memory::validate_recipient(&self.provider.resolve_base_url()?)?;
+        }
+        if self
+            .grants
+            .tools
+            .iter()
+            .any(|tool| tool == crate::tools::local_memory::NAME)
+            && self.memory.is_none()
+        {
+            return Err(HarnessError::Config(
+                "memory_recall grant requires [memory]".into(),
+            ));
         }
         if !self.grants.tools.is_empty() {
             let ws = self.grants.workspace.as_ref().ok_or_else(|| {
@@ -1390,6 +1669,20 @@ impl Config {
                 "limits.auto_compact_bytes must be 0 (off) or at least 4096, and below max_context_bytes when that is set".into(),
             ));
         }
+        if let Some(context) = &l.model_context {
+            if context.model.trim().is_empty()
+                || context.reserve_output_tokens == 0
+                || context.window_tokens > 16_000_000
+                || context
+                    .window_tokens
+                    .saturating_sub(context.reserve_output_tokens as usize)
+                    < 4096
+            {
+                return Err(HarnessError::Config(
+                    "limits.model_context requires a model, a positive output reserve, and at least 4096 input tokens in a window of at most 16000000".into(),
+                ));
+            }
+        }
         if !(crate::image::MIN_MAX_IMAGE_BYTES..=crate::image::MAX_MAX_IMAGE_BYTES)
             .contains(&l.max_image_bytes)
             || !(1..=crate::image::MAX_MAX_IMAGES).contains(&l.max_images_per_message)
@@ -1402,6 +1695,25 @@ impl Config {
             )));
         }
         self.a2a.validate()?;
+        if let Some(board) = &self.a2a.workboard {
+            if !self.a2a.enabled
+                || !crate::a2a::workboard::valid_project(&board.project)
+                || !self.mcp_servers.iter().any(|server| {
+                    server.name == board.server
+                        && server
+                            .tools
+                            .get("workboard_execute")
+                            .copied()
+                            .unwrap_or(server.default_approval)
+                            == crate::policy::ApprovalMode::Allow
+                })
+                || self.hooks.before_tool.unknown.is_some()
+            {
+                return Err(HarnessError::Config(
+                    "a2a.workboard requires an enabled listener, a Workboard project key, and a configured MCP server with workboard_execute already allowed without approval".into(),
+                ));
+            }
+        }
         if self.a2a_peers.len() > 8 || self.a2a_peers.keys().any(|name| !valid_a2a_alias(name)) {
             return Err(HarnessError::Config(
                 "a2a_peers admits up to 8 names of 1–64 characters from [a-z0-9_-]".into(),
@@ -1409,6 +1721,17 @@ impl Config {
         }
         for peer in self.a2a_peers.values() {
             peer.validate()?;
+        }
+        if !self.a2a_preferences.is_empty()
+            && (!self.grants_a2a_send()
+                || self.a2a_preferences.len() > 8
+                || self.a2a_preferences.iter().any(|(purpose, peer)| {
+                    !valid_a2a_alias(purpose) || !self.a2a_peers.contains_key(peer)
+                }))
+        {
+            return Err(HarnessError::Config(
+                "a2a_preferences requires a2a_send and admits up to 8 named purposes of 1–64 characters from [a-z0-9_-], each pointing to a configured peer".into(),
+            ));
         }
         if self.grants_a2a_send() {
             if self.a2a_peers.is_empty()
@@ -1493,7 +1816,14 @@ impl Config {
 impl ProviderConfig {
     pub(crate) fn kind(&self) -> Result<ProviderKind, HarnessError> {
         match self.kind.as_deref() {
-            None | Some("openai-compat") => Ok(ProviderKind::ChatCompletions),
+            None | Some("openai-compat") => {
+                if self.responses_encrypted_replay == Some(true) {
+                    return Err(HarnessError::Unsupported(
+                        "provider.responses_encrypted_replay requires openai-responses".into(),
+                    ));
+                }
+                Ok(ProviderKind::ChatCompletions)
+            }
             Some("openai-responses") => {
                 if self
                     .api_key_env

@@ -308,6 +308,97 @@ async fn no_turn_cap_preserves_active_compaction_and_its_recent_tool_results() {
     .await;
 }
 
+#[tokio::test]
+async fn fixed_system_overhead_does_not_repeat_model_only_checkpoints() {
+    let d = tempfile::tempdir().unwrap();
+    let args = r#"{"path":"short.txt"}"#;
+    let long = r#"{"path":"long.txt"}"#;
+    let mut steps: Vec<_> = [("r1", long), ("r2", long), ("r3", args), ("r4", args)]
+        .into_iter()
+        .map(|(id, read_args)| ok(calls_body(&[(id, "read_file", read_args)])))
+        .collect();
+    steps.push(ok(text_body("Retain the exact fixture result.")));
+    steps.extend(
+        ["r5", "r6", "r7"]
+            .into_iter()
+            .map(|id| ok(calls_body(&[(id, "read_file", args)]))),
+    );
+    steps.push(ok(text_body("Checked the requested file.")));
+    let srv = start(steps).await;
+    let fixed_system = "Fixed instructions. ".repeat(350);
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.instructions = &fixed_system;
+    s.limits = r#"
+[limits.model_context]
+model = "fake-model"
+window_tokens = 5120
+reserve_output_tokens = 1024
+"#;
+    // Give the first covered prefix material that actually reduces when
+    // summarized. Only the tool rounds after the checkpoint are small.
+    std::fs::write(
+        s.workspace().join("long.txt"),
+        "older evidence\n".repeat(200),
+    )
+    .unwrap();
+    std::fs::write(s.workspace().join("short.txt"), "fixed fixture").unwrap();
+    let (engine, sink) = s.engine();
+    let out = engine
+        .run(
+            request(None, "Read the fixture without changing it."),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let sid = out.session_id;
+    let wire = srv.requests.lock().unwrap();
+    assert_eq!(
+        out.status,
+        RunStatus::Completed,
+        "events={:?}",
+        sink.events()
+    );
+    assert_eq!(wire.len(), 9);
+    let bodies: Vec<serde_json::Value> = wire
+        .iter()
+        .map(|raw| serde_json::from_str(raw).unwrap())
+        .collect();
+    assert_eq!(
+        bodies
+            .iter()
+            .filter(|body| body.get("tools").is_none())
+            .count(),
+        1
+    );
+    assert!(bodies[4].get("tools").is_none());
+    let last = wire.last().unwrap();
+    assert!(last.contains("Retain the exact fixture result."));
+    assert!(last.contains("Read the fixture without changing it."));
+    assert!(last.contains("fixed fixture"));
+    assert!(bodies[8]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["tool_call_id"] == "r7"));
+    let records = SessionStore::new(&s.home(), "tester")
+        .records(&sid)
+        .unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r, Record::CompactionStarted { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r, Record::ToolAttempt { .. }))
+            .count(),
+        7
+    );
+}
+
 async fn assert_compacts_between_rounds(limits: &str) {
     let d = tempfile::tempdir().unwrap();
     let srv = start(vec![
@@ -436,6 +527,68 @@ async fn failed_in_run_compaction_retries_once_for_new_coverage_after_the_next_c
         2,
         "the newly covered round receives exactly one new automatic reservation"
     );
+}
+
+#[tokio::test]
+async fn in_run_checkpointing_suspends_after_two_failed_attempts() {
+    let d = tempfile::tempdir().unwrap();
+    let fail = || Step {
+        status: 500,
+        delay_ms: 0,
+        body: "fixture summary unavailable".into(),
+    };
+    let srv = start(vec![
+        ok(calls_body(&[("a", "read_file", r#"{"path":"old.txt"}"#)])),
+        ok(text_body("First round complete.")),
+        ok(calls_body(&[("b", "read_file", r#"{"path":"old.txt"}"#)])),
+        ok(text_body("Correction retained.")),
+        ok(calls_body(&[("c", "read_file", r#"{"path":"new.txt"}"#)])),
+        fail(),
+        ok(calls_body(&[("d", "read_file", r#"{"path":"new.txt"}"#)])),
+        fail(),
+        ok(calls_body(&[("e", "read_file", r#"{"path":"new.txt"}"#)])),
+        ok(text_body("Worker continues with original evidence.")),
+    ])
+    .await;
+    let mut s = Setup::new(d.path(), &srv.url);
+    s.limits = "auto_compact_bytes = 8192";
+    std::fs::write(s.workspace().join("old.txt"), "old\n".repeat(500)).unwrap();
+    std::fs::write(s.workspace().join("new.txt"), "17.50\n".repeat(1200)).unwrap();
+    let (e, sink) = s.engine();
+
+    let sid = go(&e, None, "Original task: preserve the exact amount.").await;
+    go(
+        &e,
+        Some(&sid),
+        "Correction: pending review is not completion.",
+    )
+    .await;
+    go(&e, Some(&sid), "Continue after the completed tool rounds.").await;
+
+    let requests = srv.requests.lock().unwrap();
+    assert_eq!(requests.len(), 10);
+    let final_request: serde_json::Value = serde_json::from_str(&requests[9]).unwrap();
+    assert!(
+        final_request["tools"].is_array(),
+        "third round must not trigger a summary"
+    );
+    assert!(requests[9].contains("Correction: pending review"));
+    assert!(requests[9].contains("17.50"));
+    let records = SessionStore::new(&s.home(), "tester")
+        .records(&sid)
+        .unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r, Record::CompactionStarted { .. }))
+            .count(),
+        2
+    );
+    assert!(sink.events().iter().any(|e| matches!(
+        &e.event,
+        Event::InRunAutoCompaction { reason: Some(reason), .. }
+            if reason.contains("two consecutive")
+    )));
 }
 
 #[tokio::test]

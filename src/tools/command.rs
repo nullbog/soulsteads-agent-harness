@@ -23,7 +23,9 @@ use super::fs::{map_io, Workspace};
 use super::*;
 use crate::config::{CommandsConfig, SandboxMode};
 use crate::sandbox::Ruleset;
-use crate::trusted_launch::{self, TrustedLaunch};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::trusted_launch;
+use crate::trusted_launch::TrustedLaunch;
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -41,6 +43,7 @@ pub struct RunCommand {
     cfg: CommandsConfig,
     ruleset: Option<Arc<Ruleset>>,
     per_stream: usize,
+    navigation_output: usize,
     sandbox_desc: String,
     description: String,
     trusted_launch: Option<TrustedLaunch>,
@@ -81,6 +84,7 @@ impl RunCommand {
             cfg,
             ruleset,
             per_stream,
+            navigation_output: tool_output_max_bytes.saturating_sub(7),
             sandbox_desc,
             description,
             trusted_launch: None,
@@ -106,6 +110,34 @@ impl RunCommand {
             self.cfg.timeout_secs,
             "[commands].allow",
         )
+    }
+
+    fn navigation(&self, args: &Value, argv: &[String], cwd: &str) -> Result<bool, ToolError> {
+        match args.get("cargo_navigation") {
+            None | Some(Value::Bool(false)) => return Ok(false),
+            Some(Value::Bool(true)) => {}
+            _ => {
+                return Err(ToolError::Failed(
+                    "cargo_navigation must be a boolean".into(),
+                ))
+            }
+        }
+        if argv
+            .iter()
+            .map(String::as_str)
+            .ne(super::cargo_navigation::ARGV)
+            || cwd != "."
+        {
+            return Err(ToolError::Denied(
+                "cargo_navigation requires exact argv [cargo, check, --locked, --offline, --message-format=json] and workspace-root cwd".into(),
+            ));
+        }
+        if self.navigation_output < 512 {
+            return Err(ToolError::Failed(
+                "cargo_navigation requires tool_output_max_bytes of at least 519".into(),
+            ));
+        }
+        Ok(true)
     }
 
     /// The same validation against an operator-narrowed allowlist and
@@ -183,6 +215,7 @@ impl RunCommand {
             ));
         }
 
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let filter = self
             .trusted_launch
             .map(|_| trusted_launch::filter())
@@ -192,6 +225,7 @@ impl RunCommand {
                     "trusted launch could not prepare the kernel filter: {e}"
                 ))
             })?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let mut cmd = match (self.trusted_launch, filter.as_ref()) {
             (Some(launch), Some(filter)) => launch.command(argv, filter),
             (None, None) => {
@@ -201,7 +235,19 @@ impl RunCommand {
             }
             _ => unreachable!("a trusted launch always has a filter"),
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let filter_fd = filter.as_ref().map(AsRawFd::as_raw_fd);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let (mut cmd, filter_fd) = {
+            if self.trusted_launch.is_some() {
+                return Err(ToolError::Denied(
+                    "trusted launch requires Linux x86_64".into(),
+                ));
+            }
+            let mut cmd = std::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]).env_clear();
+            (cmd, None::<libc::c_int>)
+        };
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -231,22 +277,30 @@ impl RunCommand {
                     return Err(std::io::Error::last_os_error());
                 }
                 if let Some(fd) = filter_fd {
-                    // Detach the terminal and preserve the process-group
-                    // identity used by the existing command runner.
-                    if libc::setsid() < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    // Deny ambient descriptor inheritance; the only handoff is
-                    // the sealed, non-secret filter and the capture pipes.
-                    if libc::syscall(
-                        libc::SYS_close_range,
-                        3u32,
-                        u32::MAX,
-                        libc::CLOSE_RANGE_CLOEXEC,
-                    ) != 0
-                        || libc::fcntl(fd, libc::F_SETFD, 0) < 0
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     {
-                        return Err(std::io::Error::last_os_error());
+                        // Detach the terminal and preserve the process-group
+                        // identity used by the existing command runner.
+                        if libc::setsid() < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        // Deny ambient descriptor inheritance; the only handoff is
+                        // the sealed, non-secret filter and the capture pipes.
+                        if libc::syscall(
+                            libc::SYS_close_range,
+                            3u32,
+                            u32::MAX,
+                            libc::CLOSE_RANGE_CLOEXEC,
+                        ) != 0
+                            || libc::fcntl(fd, libc::F_SETFD, 0) < 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                    {
+                        let _ = fd;
+                        return Err(std::io::ErrorKind::Unsupported.into());
                     }
                 } else if let Some(fd) = rs_fd {
                     Ruleset::restrict_self_raw(fd)?;
@@ -312,6 +366,7 @@ pub(super) struct Capture {
     head: Vec<u8>,
     tail: Vec<u8>,
     pub total: usize,
+    read_failed: bool,
 }
 
 impl Capture {
@@ -323,7 +378,10 @@ impl Capture {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => {
+                    c.read_failed = true;
+                    break;
+                }
             };
             c.push(&buf[..n], budget);
         }
@@ -368,6 +426,14 @@ impl Capture {
         all.extend_from_slice(&self.tail);
         let start = all.len().saturating_sub(n);
         String::from_utf8_lossy(&all[start..]).into_owned()
+    }
+
+    fn complete_bytes(&self) -> Option<Vec<u8>> {
+        (!self.read_failed && self.total == self.head.len() + self.tail.len()).then(|| {
+            let mut result = self.head.clone();
+            result.extend_from_slice(&self.tail);
+            result
+        })
     }
 
     pub(super) fn render(&self) -> String {
@@ -486,7 +552,8 @@ impl Tool for RunCommand {
             "argv":{"type":"array","items":{"type":"string"},"minItems":1,
                     "description":"Program and arguments, e.g. [\"cargo\",\"test\"]"},
             "cwd":{"type":"string","description":"Directory relative to the workspace root (default \".\")"},
-            "timeout_secs":{"type":"integer","minimum":1,"maximum":self.cfg.timeout_secs}},
+            "timeout_secs":{"type":"integer","minimum":1,"maximum":self.cfg.timeout_secs},
+            "cargo_navigation":{"type":"boolean","description":"Verify Rust locations from the exact already-allowed cargo check --locked --offline --message-format=json command, in the workspace root."}},
             "required":["argv"],"additionalProperties":false})
     }
     fn effect(&self) -> Effect {
@@ -494,7 +561,8 @@ impl Tool for RunCommand {
     }
 
     fn precheck(&self, args: &Value) -> Result<(), ToolError> {
-        let (_, cwd_arg, _) = self.validate(args)?;
+        let (argv, cwd_arg, _) = self.validate(args)?;
+        self.navigation(args, &argv, &cwd_arg)?;
         // The working directory must exist beneath the workspace (no effect).
         self.check_cwd(&cwd_arg)
     }
@@ -505,6 +573,13 @@ impl Tool for RunCommand {
         cancel: &CancellationToken,
     ) -> Result<ToolOutput, ToolError> {
         let (argv, cwd_arg, timeout) = self.validate(args)?;
+        let navigation = self.navigation(args, &argv, &cwd_arg)?;
+        if navigation && cancel.is_cancelled() {
+            return Err(ToolError::Failed(
+                "Cargo navigation cancelled before launch".into(),
+            ));
+        }
+        let wall_start = std::time::SystemTime::now();
         let started = Instant::now();
         let Spawned {
             group,
@@ -513,11 +588,16 @@ impl Tool for RunCommand {
         } = self.spawn(&argv, &cwd_arg)?;
         let _guard = KillOnDrop(group.clone());
         let budget = self.per_stream;
+        let stdout_budget = if navigation {
+            super::cargo_navigation::CAPTURE_LIMIT
+        } else {
+            budget
+        };
         let (out_tx, out_rx) = tokio::sync::oneshot::channel();
         let (err_tx, err_rx) = tokio::sync::oneshot::channel();
         if let Some(o) = stdout {
             std::thread::spawn(move || {
-                let _ = out_tx.send(Capture::read_all(o, budget));
+                let _ = out_tx.send(Capture::read_all(o, stdout_budget));
             });
         }
         if let Some(e) = stderr {
@@ -581,6 +661,41 @@ impl Tool for RunCommand {
             (Some(Exit::Signal(s)), false) => format!("killed by signal {s}"),
             (None, false) => "exit status unavailable".into(),
         };
+        if navigation {
+            if cancel.is_cancelled() {
+                return Err(ToolError::Interrupted(
+                    "cancelled after Cargo check; command effects may already have occurred".into(),
+                ));
+            }
+            let Some(Exit::Code(code)) = exit else {
+                return Err(ToolError::Failed(format!(
+                    "Cargo navigation unavailable: {status_line}"
+                )));
+            };
+            if timed_out || incomplete {
+                return Err(ToolError::Failed(format!(
+                    "Cargo navigation unavailable: {status_line} (complete output required)"
+                )));
+            }
+            let bytes = out.complete_bytes().ok_or_else(|| {
+                ToolError::Failed(
+                    "Cargo navigation stdout exceeded 262144 bytes or could not be read; no partial locations returned"
+                        .into(),
+                )
+            })?;
+            let ws = self.ws.clone();
+            let cap = self.navigation_output;
+            let cancel = cancel.clone();
+            let (text, checked) = blocking_value(move || {
+                super::cargo_navigation::report(&ws, &bytes, code, wall_start, cap, &cancel)
+            })
+            .await?;
+            return if checked {
+                Ok(ToolOutput { text })
+            } else {
+                Err(ToolError::Failed(text))
+            };
+        }
         let mut text = format!(
             "$ {}\ncwd: {}\n{status_line}\nduration_ms: {elapsed}\nsandbox: {}\n--- stdout ({} bytes) ---\n{}\n--- stderr ({} bytes) ---\n{}",
             shell_words(&argv),
